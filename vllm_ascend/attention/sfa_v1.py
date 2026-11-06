@@ -933,6 +933,15 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.qk_head_dim = kwargs["qk_head_dim"]
         self.v_head_dim = kwargs["v_head_dim"]
         self.q_proj = kwargs["q_proj"] if self.q_lora_rank is None else kwargs["q_b_proj"]
+        # Optional hook takes projected Q and returns content and prepared RoPE
+        # lanes before K absorption. The final argument marks decode-only work.
+        self.prepare_query_hook: (
+            Callable[
+                [torch.Tensor, torch.Tensor | None, torch.Tensor | None, bool],
+                tuple[torch.Tensor, torch.Tensor],
+            ]
+            | None
+        ) = None
         self.fused_qkv_a_proj = kwargs.get("fused_qkv_a_proj")
         self.kv_b_proj = kwargs["kv_b_proj"]
         self.o_proj = kwargs["o_proj"]
@@ -1024,15 +1033,18 @@ class AscendSFAImpl(MLAAttentionImpl):
         # The draft cache dtype can differ from the target config.
         self.kv_cache_dtype = self.vllm_config.cache_config.cache_dtype
         self.enable_sparse_sfa_turboquant = self.kv_cache_dtype == TURBOQUANT_CACHE_DTYPE
-        self.enable_sparse_sfa_c8 = self.kv_cache_dtype in ("int8", "fp8")
+        self.enable_sparse_sfa_c8 = self.kv_cache_dtype in ("int8", "fp8", "fp8_ds_mla")
         self.use_glm_int8_qsfa = (
             getattr(hf_text_config, "model_type", None) == "glm_moe_dsa"
             and get_current_hardware_profile().supports(HardwareCapability.GLM_DSA_PACKED_INT8_QSFA)
             and enable_custom_op()
         )
         if self.enable_sparse_sfa_c8:
-            self.c8_cache_dtype = kv_cache_dtype_str_to_dtype(
-                self.vllm_config.cache_config.cache_dtype, self.vllm_config.model_config
+            cache_dtype = self.vllm_config.cache_config.cache_dtype
+            self.c8_cache_dtype = (
+                torch.float8_e4m3fn
+                if cache_dtype == "fp8_ds_mla"
+                else kv_cache_dtype_str_to_dtype(cache_dtype, self.vllm_config.model_config)
             )
 
         if self.enable_sparse_sfa_turboquant:
@@ -1537,6 +1549,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 epsilon=self.kv_a_layernorm.variance_epsilon,
                 dst_type=self.c8_cache_dtype,
                 tile_size=self.sfa_qsfa_tile_size,
+                try_fused_k_rope=self._use_mistral_decode_fusion(attn_metadata, graph_only=True),
                 use_rope=self.use_rope,
             )
 
@@ -1553,6 +1566,16 @@ class AscendSFAImpl(MLAAttentionImpl):
         )
         return None, None
 
+    def _use_mistral_decode_fusion(self, attn_metadata, *, graph_only: bool = False) -> bool:
+        # K RoPE's eager dispatch costs more than the native op, so only
+        # amortize it inside FULL graphs.
+        return (
+            getattr(self, "mistral_use_rope", False)
+            and attn_metadata.num_prefills == 0
+            and attn_metadata.num_decode_tokens > 0
+            and (not graph_only or get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL)
+        )
+
     # Return `ql_nope`, `q_pe`
     def _q_proj_and_k_up_proj(self, x):
         q_nope, q_pe = (
@@ -1560,7 +1583,9 @@ class AscendSFAImpl(MLAAttentionImpl):
             .view(-1, self.local_num_heads, self.qk_head_dim)
             .split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         )
+        return self._absorb_query(q_nope), q_pe
 
+    def _absorb_query(self, q_nope: torch.Tensor) -> torch.Tensor:
         if (
             q_nope.dtype in [torch.float16, torch.bfloat16]
             and hasattr(torch_npu, "npu_transpose_batchmatmul")
@@ -1584,7 +1609,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             ql_nope = torch.bmm(q_nope, self.W_UK_T)
             # Convert from (N, B, L) to (B, N, L)
             ql_nope = ql_nope.transpose(0, 1)
-        return ql_nope, q_pe
+        return ql_nope
 
     def _v_up_proj(self, x):
         if hasattr(torch_npu, "npu_transpose_batchmatmul"):
@@ -2223,14 +2248,24 @@ class AscendSFAImpl(MLAAttentionImpl):
             self._on_kv_cache_written(kv_cache, attn_metadata)
         # native
         else:
-            assert self.fused_qkv_a_proj is not None, "q lora is required for DSA."
-            qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
-            q_c, kv_no_split = qkv_lora.split(
-                [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
-                dim=-1,
-            )
-            assert self.q_a_layernorm is not None, "q_a_layernorm must be initialized"
-            q_c = self.q_a_layernorm(q_c)
+            mistral_no_q_lora = self.q_lora_rank is None and hasattr(self, "mistral_use_rope")
+            if mistral_no_q_lora:
+                q_c = hidden_states
+                shares_kv = bool(getattr(self, "mistral_shares_kv", False))
+                if not shares_kv:
+                    assert self.kv_a_proj_with_mqa is not None
+                    kv_no_split = self.kv_a_proj_with_mqa(hidden_states)[0]
+                    if not self.mistral_use_rope:
+                        kv_no_split = torch.nn.functional.pad(kv_no_split, (0, self.qk_rope_head_dim))
+            else:
+                assert self.fused_qkv_a_proj is not None, "q lora is required for DSA."
+                qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
+                q_c, kv_no_split = qkv_lora.split(
+                    [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
+                    dim=-1,
+                )
+                assert self.q_a_layernorm is not None, "q_a_layernorm must be initialized"
+                q_c = self.q_a_layernorm(q_c)
 
             # The prepared hidden states feed the indexer's k path (same stage
             # as the weights path input).
@@ -2242,26 +2277,43 @@ class AscendSFAImpl(MLAAttentionImpl):
                 # Wait before the first main or indexer cache access.
                 self.layerwise_kv_cache_hook.wait_for_layer(layer_name)
 
-            kv_outputs: Callable[[], tuple] | tuple
-            kv_args = (kv_no_split, cos, sin, kv_cache, slot_mapping_sfa, attn_metadata)
-            # Preserve immediate non-PCP writes, including offload subclass commits.
-            kv_outputs = self.exec_kv(*kv_args, defer_wait=True) if self.pcp_enabled else self.exec_kv(*kv_args)
+            kv_outputs: Callable[[], tuple] | tuple | None
+            if mistral_no_q_lora and shares_kv:
+                # A sharing layer reads the latent cache its neighbour owns, so
+                # it must neither recompute KV nor write the cache itself. It
+                # still reaches the written hook below.
+                kv_outputs = None
+                k_pe = k_nope = knope_scale = None
+            else:
+                kv_args = (kv_no_split, cos, sin, kv_cache, slot_mapping_sfa, attn_metadata)
+                # Preserve immediate non-PCP writes, including offload subclass commits.
+                kv_outputs = self.exec_kv(*kv_args, defer_wait=True) if self.pcp_enabled else self.exec_kv(*kv_args)
             # Prioritize cache inputs before weights consumed after attention.
             if self.runtime_has_indexer and hasattr(type(self.indexer), "prepare_pcp_hidden"):
                 assert k_hidden_states is not None and indexer_attn_metadata is not None
                 k_hidden_states = self.indexer.prepare_pcp_hidden(k_hidden_states, indexer_attn_metadata)
             self._start_o_proj_weight_gather()
-            ql_nope, q_pe = self._q_proj_and_k_up_proj(q_c)
-            if callable(kv_outputs):
-                kv_outputs = kv_outputs()
-            k_pe, k_nope = kv_outputs[:2]
-            knope_scale = kv_outputs[2] if len(kv_outputs) == 3 else None
-            if self.qk_rope_head_dim:
+            prepare_query = self.prepare_query_hook
+            if prepare_query is not None:
+                decode_only = attn_metadata.num_prefills == 0 and attn_metadata.num_decode_tokens > 0
+                q_nope, q_pe = prepare_query(self.q_proj(q_c)[0], cos, sin, decode_only)
+                ql_nope = self._absorb_query(q_nope)
+            else:
+                ql_nope, q_pe = self._q_proj_and_k_up_proj(q_c)
+            if kv_outputs is not None:
+                if callable(kv_outputs):
+                    kv_outputs = kv_outputs()
+                k_pe, k_nope = kv_outputs[:2]
+                knope_scale = kv_outputs[2] if len(kv_outputs) == 3 else None
+            if prepare_query is None and self.qk_rope_head_dim:
                 q_pe = self.rope_single(q_pe, cos, sin)
             self._on_query_ready(ql_nope, q_pe, attn_metadata)
 
-            if self.uses_packed_sfa_main_cache:
+            if kv_outputs is not None and self.uses_packed_sfa_main_cache:
                 self._store_packed_kv_cache(k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata)
+            # Fires even for a layer that skipped the write above: a sharing
+            # layer owns no write, but DCP prefill still starts its KV
+            # all-gather from here, so it has to reach this hook too.
             self._on_kv_cache_written(kv_cache, attn_metadata)
 
         # Return G to its token owners while the indexer and attention run.
@@ -2405,11 +2457,24 @@ def custom_kv_rmsnorm_rope(
     epsilon: float = 1e-5,
     dst_type: torch.dtype | int = torch.float8_e4m3fn,
     tile_size: int = SFA_QSFA_TILE_SIZE,
+    try_fused_k_rope: bool = False,
     use_rope: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     rms_in, rope_in = kv.split([kv_lora_rank, qk_rope_head_dim], dim=-1)
     k_nope, _ = torch_npu.npu_rms_norm(rms_in, gamma, epsilon=epsilon)
-    k_rope = torch_npu.npu_interleave_rope(rope_in, cos, sin) if qk_rope_head_dim and use_rope else rope_in
+    k_rope = None
+    # The fused kernel applies the rotation itself, so it stays out of the way
+    # of a layer that must not rotate at all.
+    if (
+        try_fused_k_rope
+        and use_rope
+        and kv_lora_rank == 512
+        and qk_rope_head_dim == 64
+        and dst_type == torch.float8_e4m3fn
+    ):
+        k_rope = DeviceOperator.try_mistral_mla_key_rope(kv, cos, sin)
+    if k_rope is None:
+        k_rope = torch_npu.npu_interleave_rope(rope_in, cos, sin) if qk_rope_head_dim and use_rope else rope_in
 
     prefix_shape = k_nope.shape[:-1]
     # npu_rms_norm returns a contiguous tensor, so the explicit
