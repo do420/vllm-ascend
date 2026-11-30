@@ -180,6 +180,18 @@ class NPUModelRunner(GPUModelRunner):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
+        self._is_diffusion_gemma = vllm_config.model_config.architecture == "DiffusionGemmaForBlockDiffusion"
+        if self._is_diffusion_gemma:
+            if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+                raise ValueError(
+                    "DiffusionGemma on Ascend does not support prefill context parallelism. "
+                    "Set --prefill-context-parallel-size to 1."
+                )
+            if self.ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size > 1:
+                raise ValueError(
+                    "DiffusionGemma on Ascend does not support fine-grained LM-head tensor parallelism. "
+                    "Set finegrained_tp_config.lmhead_tensor_parallel_size to 1 or omit it."
+                )
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
         # Adaptive verification uses this flag to apply FIA-specific query
@@ -287,7 +299,6 @@ class NPUModelRunner(GPUModelRunner):
             self.speculator = init_speculator(self.vllm_config, self.device, self.req_states)
             # Share the update stream between the target and draft graph managers.
             self.speculator.update_stream = self.update_stream
-        self._is_diffusion_gemma = self.model_config.architecture == "DiffusionGemmaForBlockDiffusion"
         # AscendInputBuffers has extra `seq_lens_cpu` attribute.
         # so reinitialize input_buffers here.
         self.input_buffers: AscendInputBuffers = AscendInputBuffers(
