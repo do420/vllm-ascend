@@ -734,7 +734,7 @@ class AscendMistralFlashCommModel(MistralLarge4Model):
 
 
 @contextmanager
-def _use_ascend_mistral_layers(vllm_config: VllmConfig) -> Iterator[None]:
+def _use_ascend_mistral_layers(vllm_config: VllmConfig | None = None) -> Iterator[None]:
     # Upstream hard-codes these constructors. Limit replacement to model
     # construction; remove the MoE replacement once upstream exposes SP hooks.
     from vllm.models.mistral.mistral_large4.amd import model as upstream_model
@@ -743,7 +743,11 @@ def _use_ascend_mistral_layers(vllm_config: VllmConfig) -> Iterator[None]:
     original_moe = upstream_model.MistralMoE
     try:
         upstream_model.MistralMLAAttention = AscendMistralMLAAttention
-        if vllm_config.parallel_config.use_sequence_parallel_moe and get_ascend_config().enable_mistral_moe_sp:
+        if (
+            vllm_config is not None
+            and vllm_config.parallel_config.use_sequence_parallel_moe
+            and get_ascend_config().enable_mistral_moe_sp
+        ):
             upstream_model.MistralMoE = AscendMistralSequenceParallelMoE
         yield
     finally:
@@ -999,14 +1003,9 @@ class AscendMistralLarge4DSparkForCausalLM(MistralLarge4DSparkForCausalLM):
                 "Mistral Large 4 windowed DSpARK attention requires effective draft "
                 "decode_context_parallel_size=1 on Ascend. Draft DCP window masking is not supported."
             )
-        from vllm.models.mistral.mistral_large4.amd import model as upstream_model
-
-        original_attention_cls = upstream_model.MistralMLAAttention
-        upstream_model.MistralMLAAttention = AscendMistralMLAAttention
-        try:
+        # The dense draft needs the attention substitution only.
+        with _use_ascend_mistral_layers():
             super().__init__(vllm_config=vllm_config, prefix=prefix)
-        finally:
-            upstream_model.MistralMLAAttention = original_attention_cls
 
         # Draft attention must rotate with the same plain YaRN table as its
         # context KV writer. The target publishes a separate LeRoPE table.
