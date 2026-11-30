@@ -12,6 +12,7 @@ from vllm.logger import logger
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     QOS_VALUE_MAX,
     QOS_VALUE_MIN,
+    QOS_WARNING_THRESHOLD,
     Backend,
     BatchResultShapeError,
     get_scheduler_device_id,
@@ -61,7 +62,7 @@ def require_hisparse_host_tcp() -> None:
 
 MEMCACHE_THREAD_START_WAIT_S = 0.1
 MEMCACHE_SSD_MEDIA_TYPE = 2
-_HISPARSE_HOST_GET_MAX_BYTES = 256 * 1024 * 1024
+_HISPARSE_GET_MAX_BYTES = 256 * 1024 * 1024
 
 # memfabric (hybm) validates the host Ascend driver against its internal
 # minimum-version whitelist at store init time. The Innerversion field is read
@@ -90,6 +91,13 @@ def _validate_device_ub_qos() -> None:
     if not (QOS_VALUE_MIN <= qos <= QOS_VALUE_MAX):
         raise ValueError(
             f"Invalid MF_DEVICE_UB_QOS value {qos}: QoS must be an integer in [{QOS_VALUE_MIN}, {QOS_VALUE_MAX}]."
+        )
+    if qos > QOS_WARNING_THRESHOLD:
+        logger.warning(
+            "QoS %d in MF_DEVICE_UB_QOS exceeds %d. "
+            "Verify that the transfer backend and switch are configured for this priority.",
+            qos,
+            QOS_WARNING_THRESHOLD,
         )
 
 
@@ -326,18 +334,15 @@ class MemcacheBackend(Backend):
             raise ValueError("MemCache bulk GET requires one buffer list per key")
         self.ensure_initialized()
         assert self.store is not None
-        is_host = memory_location is MemoryLocation.HOST
-        direction = MmcDirect.COPY_G2H if is_host else MmcDirect.COPY_G2L
+        direction = MmcDirect.COPY_G2H if memory_location is MemoryLocation.HOST else MmcDirect.COPY_G2L
         result = []
         begin, batch_bytes = 0, 0
+        # Both copy directions acquire read leases per SDK call. Bound each
+        # call's payload, and send an indivisible oversized key on its own.
         try:
             for end in range(len(keys) + 1):
                 key_bytes = sum(sizes[end]) if end < len(keys) else 0
-                # Only Host GETs hold a host_tcp lease. An indivisible key
-                # larger than the lease batch budget is transferred alone.
-                if end > begin and (
-                    end == len(keys) or (is_host and batch_bytes + key_bytes > _HISPARSE_HOST_GET_MAX_BYTES)
-                ):
+                if end > begin and (end == len(keys) or batch_bytes + key_bytes > _HISPARSE_GET_MAX_BYTES):
                     result.extend(
                         require_aligned_batch_results(
                             "HiSparse Memcache GET",
