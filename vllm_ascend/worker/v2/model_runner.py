@@ -294,6 +294,7 @@ class NPUModelRunner(GPUModelRunner):
         if self._is_diffusion_gemma:
             # Diffusion uses upstream input preparation rather than the FIA
             # synthetic-request padding path.
+            # TODO: Remove this slice once the FIA synthetic-request padding path is retired.
             self.input_buffers.query_start_loc = self.input_buffers.query_start_loc[: self.max_num_reqs + 1]
 
         # Pinned D2H staging for corrected device state after spec rejection.
