@@ -307,9 +307,12 @@ class NPUModelRunner(GPUModelRunner):
             pin_memory=True,
         )
 
-        # NOTE: In GPUModelRunner, decode_query_len is initialized in load_model(),
-        # +1 is hardcoded here but not in vllm.
-        bonus_tokens = 0 if self._is_diffusion_gemma else 1
+        # Ascend initializes MC2 before the upstream load_model sets decode_query_len.
+        bonus_tokens = 1
+        if self._is_diffusion_gemma:
+            from vllm.model_executor.models.diffusion_gemma import DiffusionGemmaModelState
+
+            bonus_tokens = DiffusionGemmaModelState.num_new_sampled_tokens_per_step
         self.decode_query_len = self.num_speculative_steps + bonus_tokens
         # Set _mc2_tokens_capacity and _reserved_mc2_mask for MoE communication optimization.
         # TODO: remove set_cos_and_sin (together with update_cos_sin) when mla can properly handle cos/sin internally
@@ -1235,7 +1238,7 @@ class NPUModelRunner(GPUModelRunner):
         batch_req_state: BatchReqState,
         batch_desc: BatchExecutionDescriptor,
         num_active_loras: int,
-    ) -> InputBatch:
+    ) -> AscendInputBatch | InputBatch:
         # vLLM #56456 added num_active_loras to prepare_inputs on main; it
         # only feeds FastPrefillHelper, which this Ascend path does not use.
         if self._is_diffusion_gemma:
