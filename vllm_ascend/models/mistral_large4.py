@@ -49,6 +49,7 @@ vLLM-Ascend already ships. Backend selection needs no patch: a config with
 
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from itertools import islice
 from typing import Any, cast
 
 import torch
@@ -56,7 +57,7 @@ from torch import nn
 from transformers import PreTrainedConfig
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, get_current_vllm_config
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
 from vllm.distributed.parallel_state import get_ep_group
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
@@ -67,15 +68,26 @@ from vllm.model_executor.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mla import MLAModules
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from vllm.model_executor.models.interfaces import MixtureOfExperts
+from vllm.model_executor.models.utils import (
+    PPMissingLayer,
+    extract_layer_index,
+    make_empty_intermediate_tensors_factory,
+    make_layers,
+    maybe_prefix,
+    spec_decode_needs_target_embed,
+)
 from vllm.models.mistral.amd.attention import MistralMLAAttention
 from vllm.models.mistral.amd.indexer import MistralIndexer
 from vllm.models.mistral.amd.mlp import MistralMLP
 from vllm.models.mistral.amd.moe import MistralMoE
 from vllm.models.mistral.amd.ssmax import SSMaxScaling
-from vllm.models.mistral.common.layer_spec import MistralLayerSpec
+from vllm.models.mistral.common.layer_spec import MistralLayerSpec, get_layer_specs
+from vllm.models.mistral.common.rope import MistralRotaryEmbedding
 from vllm.models.mistral.mistral_large4.amd.dspark import (
     MistralLarge4DSparkForCausalLM,
 )
@@ -83,10 +95,9 @@ from vllm.models.mistral.mistral_large4.amd.model import (
     MistralLarge4ForCausalLM,
     MistralLarge4Model,
 )
+from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import HAS_TRITON
-from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
-
-from vllm_ascend import envs
+from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder, get_sparse_mla_index_group_max_rows
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter, sp_shard
@@ -96,6 +107,8 @@ from vllm_ascend.ops.rotary_embedding import (
     refresh_cos_and_sin_cache_interleaved,
 )
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+
+from vllm_ascend import envs
 
 __all__ = [
     "AscendMistralIndexerBackend",
@@ -675,24 +688,31 @@ class AscendMistralSequenceParallelMoE(MistralMoE):
 class AscendMistralFlashCommModel(MistralLarge4Model):
     """Keep residual and MoE activations sharded between attention calls."""
 
+    supports_aux_hidden_states_over_pp = True
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
-        intermediate_tensors: object = None,
+        intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-        if inputs_embeds is not None:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
+        if self.start_layer:
+            assert intermediate_tensors is not None
+            hidden_states = intermediate_tensors["hidden_states"]
+            residual = intermediate_tensors["residual"]
+        elif inputs_embeds is not None:
             hidden_states = inputs_embeds
+            residual = None
         else:
             assert input_ids is not None
             hidden_states = self.embed_input_ids(input_ids)
+            residual = None
         num_tokens = hidden_states.shape[0]
         log_positions = torch.log(positions.to(torch.float32) + 1)
-        residual = None
         is_sharded = False
-        aux_hidden_states: list[torch.Tensor] = []
-        for idx, layer in enumerate(self.layers):
+        aux_hidden_states = self.collect_remote_aux_hidden_states(intermediate_tensors)
+        for idx, layer in enumerate(islice(self.layers, self.start_layer, self.end_layer), self.start_layer):
             use_sp = getattr(layer, "use_flashcomm1", False)
             # Track layout explicitly: with one token, a TP shard and the
             # full input both have one row, so shape comparisons are unsafe.
@@ -705,7 +725,7 @@ class AscendMistralFlashCommModel(MistralLarge4Model):
                 residual = sp_all_gather(residual)[:num_tokens]
             is_sharded = use_sp
             hidden_states, residual = layer.input_norm(hidden_states, residual)
-            if idx in self.aux_hidden_state_layers:
+            if idx in self.aux_hidden_state_layers and (not self.start_layer or idx > self.start_layer):
                 aux = sp_all_gather(residual)[:num_tokens] if is_sharded else residual
                 aux_hidden_states.append(aux.clone())
             if use_sp:
@@ -724,6 +744,19 @@ class AscendMistralFlashCommModel(MistralLarge4Model):
                     hidden_states = sp_shard(layer.mlp(hidden_states))
             else:
                 hidden_states, residual = layer(positions, hidden_states, residual, log_positions, self.rotary_emb)
+        if self.end_layer < len(self.layers):
+            if is_sharded:
+                hidden_states = sp_all_gather(hidden_states)[:num_tokens]
+                residual = sp_all_gather(residual)[:num_tokens]
+            if self.end_layer in self.aux_hidden_state_layers:
+                aux_hidden_states.append(hidden_states + residual)
+            return IntermediateTensors(
+                {
+                    "hidden_states": hidden_states,
+                    "residual": residual,
+                    **self.pack_local_aux_hidden_states(aux_hidden_states),
+                }
+            )
         hidden_states, residual = self.layers[-1].residual_norm(self.norm, hidden_states, residual)
         if is_sharded:
             hidden_states = sp_all_gather(hidden_states)[:num_tokens]
@@ -731,6 +764,47 @@ class AscendMistralFlashCommModel(MistralLarge4Model):
             aux = sp_all_gather(residual)[:num_tokens] if is_sharded else residual
             aux_hidden_states.append(aux.clone())
         return (hidden_states, aux_hidden_states) if aux_hidden_states else hidden_states
+
+
+class AscendMistralPipelineModel(AscendMistralFlashCommModel):
+    """Build only this PP rank's decoder layers, retaining checkpoint indices."""
+
+    def __init__(self, vllm_config: VllmConfig, prefix: str) -> None:
+        from vllm.models.mistral.mistral_large4.amd.model import MistralLarge4DecoderLayer
+
+        nn.Module.__init__(self)
+        config = self.config = vllm_config.model_config.hf_config
+        self.layer_specs = get_layer_specs(config)
+        self.embed_tokens = (
+            VocabParallelEmbedding(config.vocab_size, config.hidden_size, prefix=f"{prefix}.embed_tokens")
+            if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config)
+            else PPMissingLayer()
+        )
+        self.rotary_emb = MistralRotaryEmbedding(config, config.qk_rope_head_dim)
+        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        topk = group = None
+        if getattr(config, "index_topk", None) is not None:
+            topk = torch.empty(max_tokens, config.index_topk, dtype=torch.int32)
+            group = SparseMLAIndexGroupBuilder(topk, get_sparse_mla_index_group_max_rows(vllm_config))
+        zero_kv = (torch.zeros(max_tokens, config.kv_lora_rank), torch.zeros(max_tokens, 1, config.qk_rope_head_dim))
+
+        def make_layer(prefix: str) -> nn.Module:
+            spec = self.layer_specs[extract_layer_index(prefix)]
+            return MistralLarge4DecoderLayer(vllm_config, config, spec, prefix, topk, group, zero_kv)
+
+        self.start_layer, self.end_layer, self.layers = make_layers(
+            len(self.layer_specs), make_layer, prefix=f"{prefix}.layers"
+        )
+        local_specs = self.layer_specs[self.start_layer : self.end_layer]
+        if not local_specs or (local_specs[0].use_sparse and not local_specs[0].has_indexer):
+            raise ValueError(f"Mistral PP stage at {self.start_layer} must start with a local attention/indexer.")
+        if any(not self.start_layer <= spec.kv_source_layer < self.end_layer for spec in local_specs):
+            raise ValueError(
+                "Mistral PP stage crosses a shared KV dependency. Use VLLM_PP_LAYER_PARTITION=35,37 for ML4."
+            )
+        self.norm = (
+            RMSNorm(config.hidden_size, eps=config.rms_norm_eps) if get_pp_group().is_last_rank else PPMissingLayer()
+        )
 
 
 @contextmanager
@@ -759,10 +833,12 @@ def _adopt_flashcomm1(model: MistralLarge4Model, vllm_config: VllmConfig) -> Non
     if not vllm_config.parallel_config.use_sequence_parallel_moe:
         return
     for layer in model.layers:
-        if isinstance(layer.mlp, MistralMoE):
+        if isinstance(getattr(layer, "mlp", None), MistralMoE):
             layer.use_flashcomm1 = True
             layer.self_attn.o_proj.reduce_results = False
-    model.__class__ = AscendMistralFlashCommModel
+    if not isinstance(model, AscendMistralFlashCommModel):
+        model.start_layer, model.end_layer = 0, len(model.layers)
+        model.__class__ = AscendMistralFlashCommModel
 
 
 def validate_moe_parallelism(vllm_config: VllmConfig) -> None:
@@ -931,11 +1007,33 @@ class AscendMistralLarge4ForCausalLM(MistralLarge4ForCausalLM, MistralLarge4Mixt
     offers no hook for the attention class, so they are switched afterwards.
     """
 
+    supports_pp = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         _reject_unsupported(vllm_config)
         validate_moe_parallelism(vllm_config)
         with _use_ascend_mistral_layers(vllm_config):
-            super().__init__(vllm_config=vllm_config, prefix=prefix)
+            if vllm_config.parallel_config.pipeline_parallel_size == 1:
+                super().__init__(vllm_config=vllm_config, prefix=prefix)
+            else:
+                from vllm.models.mistral.mistral_large4.amd.model import _map_quant_config_layers
+
+                nn.Module.__init__(self)
+                config = self.config = vllm_config.model_config.hf_config
+                if vllm_config.quant_config is not None:
+                    _map_quant_config_layers(vllm_config.quant_config, prefix)
+                self.model = AscendMistralPipelineModel(vllm_config, maybe_prefix(prefix, "model"))
+                self.lm_head = (
+                    ParallelLMHead(config.vocab_size, config.hidden_size, prefix=maybe_prefix(prefix, "lm_head"))
+                    if get_pp_group().is_last_rank
+                    else PPMissingLayer()
+                )
+                self.logits_processor = LogitsProcessor(
+                    config.vocab_size, soft_cap=getattr(config, "softmax_tanh_gating", None)
+                )
+                self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
+                    ["hidden_states", "residual"], config.hidden_size
+                )
         # Upstream fails fast when an unsupported deployment asks for the
         # specialized decode; on Ascend it is never built, since its runtime is
         # HIP IPC and peer memory.
@@ -964,6 +1062,23 @@ class AscendMistralLarge4ForCausalLM(MistralLarge4ForCausalLM, MistralLarge4Mixt
         return AscendModelState
 
     def load_weights(self, weights):
+        if isinstance(self.model, AscendMistralPipelineModel):
+            start, end = self.model.start_layer, self.model.end_layer
+            missing = tuple(
+                ckpt
+                for ckpt, module in (
+                    ("tok_embeddings.", self.model.embed_tokens),
+                    ("norm.", self.model.norm),
+                    ("output.", self.lm_head),
+                )
+                if isinstance(module, PPMissingLayer)
+            )
+            weights = (
+                (name, weight)
+                for name, weight in weights
+                if not name.startswith(missing)
+                and (not name.startswith("layers.") or start <= int(name.split(".", 2)[1]) < end)
+            )
         quant_config = get_current_vllm_config().quant_config
         if quant_config is not None and quant_config.get_name() == "ascend":
             weights = _restore_mxfp8_kv_projections(weights)
