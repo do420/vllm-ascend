@@ -1355,6 +1355,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
         output: torch.Tensor,
     ):
         with attention_transfer_window():
+            if attn_metadata.num_actual_tokens == 0:
+                return output.zero_()
+
             diffusion_causal = getattr(attn_metadata, "diffusion_causal", None)
             if isinstance(diffusion_causal, torch.Tensor):
                 # KV has already been written once by forward(). Both calls
