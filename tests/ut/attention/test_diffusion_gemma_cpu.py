@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import ast
-import re
 from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
@@ -12,6 +11,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+import regex
 import torch
 
 SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend"
@@ -203,5 +203,5 @@ def test_diffusion_parallel_config_is_validated_at_startup(architecture, pcp_siz
         model_config=SimpleNamespace(architecture=architecture),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
     )
-    with pytest.raises(ValueError, match=re.escape(error)) if error else nullcontext():
+    with pytest.raises(ValueError, match=regex.escape(error)) if error else nullcontext():
         exec(code, {"self": SimpleNamespace(), "vllm_config": config, "get_ascend_config": get_ascend_config})
