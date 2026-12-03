@@ -1073,7 +1073,10 @@ class AscendMistralLarge4ForCausalLM(MistralLarge4ForCausalLM, MistralLarge4Mixt
         _adopt_flashcomm1(self.model, vllm_config)
 
         shared = adopt_ascend_modules(self)
-        expected = sum(spec.shares_kv for spec in self.model.layer_specs)
+        specs = self.model.layer_specs
+        if isinstance(self.model, AscendMistralPipelineModel):
+            specs = specs[self.model.start_layer : self.model.end_layer]
+        expected = sum(spec.shares_kv for spec in specs)
         if shared != expected:
             raise ValueError(
                 f"Installed the KV-sharing write skip on {shared} layers, but "
