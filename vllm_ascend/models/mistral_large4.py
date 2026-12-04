@@ -99,6 +99,7 @@ from vllm.models.mistral.mistral_large4.amd.model import (
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder, get_sparse_mla_index_group_max_rows
+
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadata
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -109,8 +110,6 @@ from vllm_ascend.ops.rotary_embedding import (
     refresh_cos_and_sin_cache_interleaved,
 )
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
-
-from vllm_ascend import envs
 
 __all__ = [
     "AscendMistralIndexerBackend",
@@ -491,8 +490,7 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
         # values once the model is compiled.
         self.log_positions: torch.Tensor | None = None
         self._enable_indexer_query_fusion = (
-            envs.VLLM_ASCEND_MISTRAL_INDEXER_Q_FUSION
-            and HAS_TRITON
+            HAS_TRITON
             and self.enable_sparse_li_c8
             and self.c8_k_cache_dtype == torch.float8_e4m3fn
             and self.qk_rope_head_dim == 64
@@ -1039,6 +1037,7 @@ class AscendMistralLarge4ForCausalLM(MistralLarge4ForCausalLM, MistralLarge4Mixt
     """
 
     supports_pp = True
+    supports_device_sequence_lengths = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         _reject_unsupported(vllm_config)

@@ -80,6 +80,13 @@ class AscendModelState(DefaultModelState):
     kvpp_is_dummy_run: bool = False
     device_metadata: "TargetDeviceMetadata | None" = None
 
+    @property
+    def supports_device_sequence_lengths(self) -> bool:
+        if getattr(self.model, "supports_device_sequence_lengths", False) is True:
+            return True
+        language_model = getattr(self.model, "language_model", None)
+        return getattr(language_model, "supports_device_sequence_lengths", False) is True
+
     def runner_plan_launch_d2h(self, **kwargs) -> None:
         """Runner-assigned hook: plan and launch the delayed D2H batch."""
 
@@ -459,20 +466,6 @@ class AscendModelState(DefaultModelState):
             return prepare_engram_graph_inputs(num_tokens)
         return {}
 
-    def _target_attn_groups_for_step(self, attn_groups, input_batch, cudagraph_mode, for_capture):
-        flashmla_groups = getattr(self, "_flashmla_target_graph_groups", None)
-        if (
-            flashmla_groups is not None
-            and attn_groups is flashmla_groups[0]
-            and cudagraph_mode == CUDAGraphMode.FULL
-            and not for_capture
-            and not input_batch.is_dummy
-            and self.pcp_manager is None
-            and getattr(self, "_offload_req_ids", None) is None
-        ):
-            return flashmla_groups[1]
-        return attn_groups
-
     def prepare_attn(
         self,
         input_batch: AscendInputBatch,
@@ -631,7 +624,7 @@ class AscendModelState(DefaultModelState):
         self._decoder_replay_common_metadata = {}
         xlite_cfg: XliteGraphConfig | None = getattr(get_ascend_config(), "xlite_graph_config", None)
         self.attn_metadata = build_metadata(
-            attn_groups=self._target_attn_groups_for_step(attn_groups, input_batch, cudagraph_mode, for_capture),
+            attn_groups=attn_groups,
             num_reqs=num_reqs,
             num_actual_reqs=num_actual_reqs,
             num_tokens=num_input_tokens,
