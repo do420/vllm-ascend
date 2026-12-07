@@ -370,9 +370,6 @@ class AscendMistralMLAAttention(MistralMLAAttention):
         impl.mistral_ssmax = self.ssmax
         impl.mistral_use_rope = spec.use_rope
         impl.mistral_shares_kv = spec.shares_kv
-        if spec.use_sparse and spec.use_rope:
-            impl.mistral_mla_query_op = DeviceOperator.get_mistral_mla_query_op()
-            impl.mistral_mla_key_rope_op = DeviceOperator.get_mistral_mla_key_rope_op()
 
         install_log_positions_hook(self.attn, impl)
 
@@ -478,17 +475,16 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
         # traced model forward would hand this backend the previous step's
         # values once the model is compiled.
         self.log_positions: torch.Tensor | None = None
-        self._fused_query_op = None
-        if (
-            self.enable_sparse_li_c8
+        self._enable_indexer_query_fusion = (
+            DeviceOperator.supports_mistral_fusions
+            and self.enable_sparse_li_c8
             and self.c8_k_cache_dtype == torch.float8_e4m3fn
             and self.qk_rope_head_dim == 64
             and self.ssmax is not None
             and not self.ssmax.fused
             and not self.use_pcp
             and get_current_vllm_config().parallel_config.decode_context_parallel_size == 1
-        ):
-            self._fused_query_op = DeviceOperator.get_mistral_indexer_query_op()
+        )
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
@@ -573,12 +569,14 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
         sin: torch.Tensor,
         weights: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if self._fused_query_op is None or self.ssmax is None or self.log_positions is None:
+        if not self._enable_indexer_query_fusion or self.ssmax is None or self.log_positions is None:
             return self.project_query(q_c, hidden_states, cos, sin), weights
 
         q = self.wq_b(self.q_input_norm(hidden_states))[0].view(-1, self.n_head, self.head_dim)
         log_positions = self._step_log_positions(q.shape[0])
-        fused = self._fused_query_op(q, weights, log_positions, self.ssmax.s, self.ssmax.b, cos, sin)
+        fused = DeviceOperator.try_mistral_indexer_query(
+            q, weights, log_positions, self.ssmax.s, self.ssmax.b, cos, sin
+        )
         if fused is not None:
             return fused
         return self.apply_indexer_rope(self._scale_indexer_query(q), cos, sin), weights
