@@ -49,7 +49,7 @@ from vllm_ascend.attention.utils import (
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
-from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.device_op import DeviceOperator, MistralMLAKeyRoPEOp, MistralMLAQueryOp
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
@@ -517,6 +517,7 @@ class AscendSFAMetadata:
 
 
 M = TypeVar("M", bound=AscendSFAMetadata)
+_FusionOp = TypeVar("_FusionOp")
 
 
 def needs_pcp_kv_gather(attn_metadata: AscendSFAMetadata, is_decode_sharded: bool) -> bool:
@@ -801,6 +802,8 @@ class AscendSFAImpl(MLAAttentionImpl):
     # SFA consumes top-k indices itself and has no native dense-MHA entrypoint.
     is_sparse: ClassVar[bool] = True
     supports_dense_mha_prefill: bool = False
+    mistral_mla_query_op: MistralMLAQueryOp | None = None
+    mistral_mla_key_rope_op: MistralMLAKeyRoPEOp | None = None
 
     # ``W_UV``/``W_UK_T`` are injected during ``process_weights_after_loading``
     # through ``replace_parameter``, which is ``setattr``-based and therefore
@@ -1492,7 +1495,9 @@ class AscendSFAImpl(MLAAttentionImpl):
                 epsilon=self.kv_a_layernorm.variance_epsilon,
                 dst_type=self.c8_cache_dtype,
                 tile_size=self.sfa_qsfa_tile_size,
-                try_fused_k_rope=self._use_mistral_decode_fusion(attn_metadata, graph_only=True),
+                fused_k_rope_op=self._select_mistral_decode_fusion(
+                    self.mistral_mla_key_rope_op, attn_metadata, graph_only=True
+                ),
                 use_rope=self.use_rope,
             )
 
@@ -1509,16 +1514,20 @@ class AscendSFAImpl(MLAAttentionImpl):
         )
         return None, None
 
-    def _use_mistral_decode_fusion(self, attn_metadata, *, graph_only: bool = False) -> bool:
+    def _select_mistral_decode_fusion(
+        self, op: _FusionOp | None, attn_metadata: AscendSFAMetadata, *, graph_only: bool = False
+    ) -> _FusionOp | None:
         # K RoPE's eager dispatch costs more than the native op, so only
         # amortize it inside FULL graphs.
-        return (
-            DeviceOperator.supports_mistral_fusions
+        if (
+            op is not None
             and getattr(self, "mistral_use_rope", False)
             and attn_metadata.num_prefills == 0
             and attn_metadata.num_decode_tokens > 0
             and (not graph_only or get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL)
-        )
+        ):
+            return op
+        return None
 
     # Return `ql_nope`, `q_pe`
     def _q_proj_and_k_up_proj(self, x):
@@ -1559,7 +1568,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         cos: torch.Tensor | None = None,
         sin: torch.Tensor | None = None,
         *,
-        try_fused: bool = False,
+        fused_query_op: MistralMLAQueryOp | None = None,
     ):
         """Mistral Large 4 query path for the no-q-LoRA SFA contract.
 
@@ -1590,8 +1599,8 @@ class AscendSFAImpl(MLAAttentionImpl):
                 )
             if log_positions.shape[0] != q.shape[0]:
                 log_positions = log_positions[: q.shape[0]]
-            if try_fused and use_rope and self.qk_nope_head_dim == self.qk_rope_head_dim == 64:
-                fused = DeviceOperator.try_mistral_mla_query(q, log_positions, ssmax.s, ssmax.b, cos, sin)
+            if fused_query_op is not None and use_rope and self.qk_nope_head_dim == self.qk_rope_head_dim == 64:
+                fused = fused_query_op(q, log_positions, ssmax.s, ssmax.b, cos, sin)
 
         if fused is None:
             if use_rope and cos is not None and sin is not None:
@@ -2365,7 +2374,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                     hidden_states,
                     cos,
                     sin,
-                    try_fused=self._use_mistral_decode_fusion(attn_metadata),
+                    fused_query_op=self._select_mistral_decode_fusion(self.mistral_mla_query_op, attn_metadata),
                 )
             else:
                 ql_nope, q_pe = self._q_proj_and_k_up_proj(q_c)
@@ -2511,7 +2520,7 @@ def custom_kv_rmsnorm_rope(
     epsilon: float = 1e-5,
     dst_type: torch.dtype | int = torch.float8_e4m3fn,
     tile_size: int = SFA_QSFA_TILE_SIZE,
-    try_fused_k_rope: bool = False,
+    fused_k_rope_op: MistralMLAKeyRoPEOp | None = None,
     use_rope: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     rms_in, rope_in = kv.split([kv_lora_rank, qk_rope_head_dim], dim=-1)
@@ -2520,13 +2529,13 @@ def custom_kv_rmsnorm_rope(
     # The fused kernel applies the rotation itself, so it stays out of the way
     # of a layer that must not rotate at all.
     if (
-        try_fused_k_rope
+        fused_k_rope_op is not None
         and use_rope
         and kv_lora_rank == 512
         and qk_rope_head_dim == 64
         and dst_type == torch.float8_e4m3fn
     ):
-        k_rope = DeviceOperator.try_mistral_mla_key_rope(kv, cos, sin)
+        k_rope = fused_k_rope_op(kv, cos, sin)
     if k_rope is None:
         k_rope = torch_npu.npu_interleave_rope(rope_in, cos, sin) if qk_rope_head_dim and use_rope else rope_in
 
