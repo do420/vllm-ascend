@@ -554,6 +554,7 @@ class AscendConfig:
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
             "multistream_overlap_shared_expert": false,
+            "enable_shared_expert_block_fp8_swiglu_mx": false,
             "enable_kv_nz": false,
             "kv_trace": {"enabled": false, "action": "log"},
             "kv_pool_range_debug": false,
@@ -697,6 +698,7 @@ class AscendConfig:
     )
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
+    enable_shared_expert_block_fp8_swiglu_mx: bool = False
     # Isolate Mistral MoE SP while retaining FlashComm1 attention/norm SP.
     enable_mistral_moe_sp: bool = True
     enable_kv_nz: bool = False

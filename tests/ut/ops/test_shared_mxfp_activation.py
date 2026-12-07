@@ -68,7 +68,6 @@ class TestSharedMXFPActivation(unittest.TestCase):
         self.quantized = SimpleNamespace(shape=(36, 2048))
         self.fused = Mock(return_value=(self.quantized, "scale", None))
         self.fused_block = Mock(return_value=(self.quantized, "scale"))
-        self.envs = SimpleNamespace(VLLM_ASCEND_MISTRAL_SHARED_SWIGLU_MX=False)
         self.torch = SimpleNamespace(
             bfloat16="bf16",
             float8_e4m3fn="fp8",
@@ -77,7 +76,6 @@ class TestSharedMXFPActivation(unittest.TestCase):
         self.namespace: dict[str, Any] = {
             "torch": self.torch,
             "torch_npu": SimpleNamespace(npu_swiglu_mx_quant=self.fused_block),
-            "envs": self.envs,
             "QuantType": self.quant,
             "Enum": Enum,
             "auto": auto,
@@ -111,6 +109,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
         self.executor.quant_type = self.quant.W8A8MXFP
         self.executor.lora_context = None
         self.executor.multistream_overlap = True
+        self.executor.enable_block_fp8_swiglu_mx = False
         self.executor.swiglu_limit = 0.0
         self.gate_up = SimpleNamespace(dtype="bf16", ndim=2, shape=(36, 4096))
         self.executor.part1 = Mock(return_value=self.gate_up)
@@ -189,15 +188,22 @@ class TestSharedMXFPActivation(unittest.TestCase):
                 self.executor._prepare_linear_input_for_overlap.assert_called_once_with(down, "original_activation")
                 down.assert_called_once_with("original_activation")
 
-    def test_block_fp8_fusion_is_opt_in_and_limited_to_small_batches(self):
+    def test_block_fp8_fusion_requires_opt_in_mxfp8_and_small_batches(self):
         down = self.executor.layer.down_proj
         block = self.block_scheme_cls()
         block.mxfp8_method = down.quant_method.quant_method
         down.quant_method.quant_method = block
         self.executor.quant_type = self.quant.NONE
-        for enabled, tokens, can_fuse in ((False, 8, False), (True, 8, True), (True, 9, False)):
-            with self.subTest(enabled=enabled, tokens=tokens):
-                self.envs.VLLM_ASCEND_MISTRAL_SHARED_SWIGLU_MX = enabled
+        cases = (
+            (False, True, 8, False),
+            (True, True, 8, True),
+            (True, True, 9, False),
+            (True, False, 8, False),
+        )
+        for enabled, use_mxfp8, tokens, can_fuse in cases:
+            with self.subTest(enabled=enabled, use_mxfp8=use_mxfp8, tokens=tokens):
+                self.executor.enable_block_fp8_swiglu_mx = enabled
+                block.use_mxfp8 = use_mxfp8
                 self.gate_up.shape = (tokens, 4096)
                 self.fused_block.reset_mock()
                 down.reset_mock()
