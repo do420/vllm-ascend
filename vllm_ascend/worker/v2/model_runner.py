@@ -1421,11 +1421,7 @@ class NPUModelRunner(GPUModelRunner):
             and use_flashmla
             and getattr(self.model_state, "device_metadata", None) is not None
         )
-        device_sequence_lengths = (
-            getattr(self.model_state, "supports_device_sequence_lengths", False) is True
-            and getattr(self.speculator, "supports_device_sequence_lengths", False) is True
-        )
-        if not (kimi_k31_device_lengths or device_sequence_lengths) and (
+        if not kimi_k31_device_lengths and (
             self.model_config.architecture
             not in (
                 "MiniMaxM3SparseForCausalLM",
