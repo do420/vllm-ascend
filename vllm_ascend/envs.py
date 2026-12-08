@@ -92,9 +92,6 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
-    # Opt-in MX shared-expert activation fusion for Mistral Large 4.
-    # Defaults to 0 and does not contain sensitive information.
-    "VLLM_ASCEND_MISTRAL_SHARED_SWIGLU_MX": lambda: os.getenv("VLLM_ASCEND_MISTRAL_SHARED_SWIGLU_MX", "0") == "1",
 }
 
 # end-env-vars-definition
