@@ -12,7 +12,6 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention, MLACommonMetadataBuilder
 from vllm.model_executor.utils import replace_parameter
-from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size, kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (
@@ -1514,7 +1513,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         # K RoPE's eager dispatch costs more than the native op, so only
         # amortize it inside FULL graphs.
         return (
-            HAS_TRITON
+            DeviceOperator.supports_mistral_fusions
             and getattr(self, "mistral_use_rope", False)
             and attn_metadata.num_prefills == 0
             and attn_metadata.num_decode_tokens > 0
@@ -1592,9 +1591,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             if log_positions.shape[0] != q.shape[0]:
                 log_positions = log_positions[: q.shape[0]]
             if try_fused and use_rope and self.qk_nope_head_dim == self.qk_rope_head_dim == 64:
-                from vllm_ascend.ops.triton.mistral.mla_q import try_ssmax_split_rope
-
-                fused = try_ssmax_split_rope(q, log_positions, ssmax.s, ssmax.b, cos, sin)
+                fused = DeviceOperator.try_mistral_mla_query(q, log_positions, ssmax.s, ssmax.b, cos, sin)
 
         if fused is None:
             if use_rope and cos is not None and sin is not None:
@@ -2529,9 +2526,7 @@ def custom_kv_rmsnorm_rope(
         and qk_rope_head_dim == 64
         and dst_type == torch.float8_e4m3fn
     ):
-        from vllm_ascend.ops.triton.mistral.mla_k_rope import try_slice_k_rope
-
-        k_rope = try_slice_k_rope(kv, cos, sin)
+        k_rope = DeviceOperator.try_mistral_mla_key_rope(kv, cos, sin)
     if k_rope is None:
         k_rope = torch_npu.npu_interleave_rope(rope_in, cos, sin) if qk_rope_head_dim and use_rope else rope_in
 
