@@ -1,4 +1,5 @@
 import ast
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
@@ -3112,12 +3113,12 @@ def test_kimi_local_tp_keeps_cpu_lengths_for_other_target_paths(unsupported):
 
 @pytest.mark.parametrize("target", ["glm", "kimi_k31", "mistral"])
 def test_mla_dspark_fallback_copies_and_waits(target):
-    make_runner = {
+    runner_factories: dict[str, Callable[[], tuple[NPUModelRunner, SimpleNamespace, SimpleNamespace]]] = {
         "glm": _glm_mla_device_length_runner,
         "kimi_k31": _kimi_k31_device_length_runner,
         "mistral": _mistral_mla_device_length_runner,
-    }[target]
-    runner, output, batch = make_runner()
+    }
+    runner, output, batch = runner_factories[target]()
     runner.vllm_config.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
     if target != "mistral":
         runner.speculator.use_flashmla = False
