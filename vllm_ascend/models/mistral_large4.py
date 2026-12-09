@@ -1079,7 +1079,6 @@ class AscendMistralLarge4ForCausalLM(MistralLarge4ForCausalLM, MistralLarge4Mixt
     """
 
     supports_pp = True
-    supports_device_sequence_lengths = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         _reject_unsupported(vllm_config)
