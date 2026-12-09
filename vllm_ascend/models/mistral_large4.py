@@ -489,8 +489,7 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
         # values once the model is compiled.
         self.log_positions: torch.Tensor | None = None
         self._enable_indexer_query_fusion = (
-            DeviceOperator.supports_mistral_fusions
-            and self.enable_sparse_li_c8
+            self.enable_sparse_li_c8
             and self.c8_k_cache_dtype == torch.float8_e4m3fn
             and self.qk_rope_head_dim == 64
             and self.ssmax is not None
@@ -592,7 +591,7 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
         )
         if fused is not None:
             return fused
-        return self.apply_indexer_rope(self._scale_indexer_query(q), cos, sin), weights
+        return self.apply_indexer_rope(self.ssmax(q, log_positions), cos, sin), weights
 
 
 def prepare_indexer_for_ascend(indexer: nn.Module, config: Any) -> nn.Module:
