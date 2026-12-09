@@ -555,6 +555,7 @@ class AscendConfig:
             "enable_prefill_mc2": false,
             "multistream_overlap_shared_expert": false,
             "enable_shared_expert_block_fp8_swiglu_mx": false,
+            "enable_mistral_moe_sp": true,
             "enable_kv_nz": false,
             "kv_trace": {"enabled": false, "action": "log"},
             "kv_pool_range_debug": false,
