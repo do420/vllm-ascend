@@ -1513,8 +1513,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         # K RoPE's eager dispatch costs more than the native op, so only
         # amortize it inside FULL graphs.
         return (
-            DeviceOperator.supports_mistral_fusions
-            and getattr(self, "mistral_use_rope", False)
+            getattr(self, "mistral_use_rope", False)
             and attn_metadata.num_prefills == 0
             and attn_metadata.num_decode_tokens > 0
             and (not graph_only or get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL)
