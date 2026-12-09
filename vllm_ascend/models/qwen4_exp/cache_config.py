@@ -210,10 +210,10 @@ def build_qwen4_kv_cache_layout(
     # private allocation and owner mapping below.
     required = (QSA_MAIN, QSA_RAW, QSA_COMPRESSED, GDN)
     owner_roles = (*required, PLE)
-    missing = [role for role in required if not role_members[role]]
-    if missing or unknown:
+    missing_roles = [role for role in required if not role_members[role]]
+    if missing_roles or unknown:
         details = [(name, type(spec).__name__) for name, spec in unknown]
-        raise ValueError(f"Qwen4 QSA hybrid cache layout is incomplete: missing={missing}, unsupported={details}")
+        raise ValueError(f"Qwen4 QSA hybrid cache layout is incomplete: missing={missing_roles}, unsupported={details}")
 
     qsa_by_role: dict[str, dict[str, tuple[str, KVCacheSpec]]] = {}
     for role in (QSA_MAIN, QSA_RAW, QSA_COMPRESSED):

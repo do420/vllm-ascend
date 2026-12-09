@@ -3244,6 +3244,7 @@ class AscendMLAImpl(MLAAttentionImpl):
                 and not self.use_dcp
                 and not self.is_pcp_decode_sharded
             ):
+                assert actual_seq_lengths is not None
                 query_width = max(end - start for start, end in zip([0, *actual_seq_lengths], actual_seq_lengths))
                 draft_window = MLADraftWindow(self.sliding_window, block_size, query_width)
             if self.fa_quant_layer:
@@ -3320,6 +3321,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         block_table = decode_meta.block_table
         seq_lens_list = decode_meta.seq_lens_list
         if draft_window is not None:
+            assert actual_seq_lengths is not None
             block_table, attn_mask, seq_lens_list = draft_window.prepare(
                 block_table, seq_lens_list, len(actual_seq_lengths), capture=_EXTRA_CTX.capturing
             )

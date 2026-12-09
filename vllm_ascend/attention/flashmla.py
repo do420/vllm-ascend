@@ -500,6 +500,8 @@ class FlashMLADraftWindow:
     block_table: torch.Tensor
 
     def refresh(self, flash: "FlashMLADecode", window_size: int) -> None:
+        token_live = flash.token_live
+        assert token_live is not None
         # Treat each query as a separate one-token sequence. The right-aligned
         # band then ends at the same last KV token for every draft query.
         reqs = torch.searchsorted(flash.cu[1:], self.cu[:-1], right=True).clamp_max(flash.used_q.numel() - 1)
@@ -507,9 +509,9 @@ class FlashMLADraftWindow:
         first_pages = (lengths - window_size).clamp_min(0) // FLASHMLA_BLOCK_SIZE
         columns = first_pages[:, None] + torch.arange(self.block_table.shape[1], device=self.cu.device)
         columns = columns.clamp_max(flash.block_table.shape[1] - 1)
-        self.used_q.copy_(flash.token_live)
+        self.used_q.copy_(token_live)
         self.cache_lens.copy_(lengths - first_pages * FLASHMLA_BLOCK_SIZE)
-        self.cache_lens.masked_fill_(~flash.token_live, 0)
+        self.cache_lens.masked_fill_(~token_live, 0)
         self.block_table.copy_(flash.block_table[reqs[:, None], columns])
 
 
