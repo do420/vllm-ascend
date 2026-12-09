@@ -420,12 +420,7 @@ class AscendMistralMLAAttention(MistralMLAAttention):
                 )
             if log_positions.shape[0] != q.shape[0]:
                 log_positions = log_positions[: q.shape[0]]
-            if (
-                decode_only
-                and use_rope
-                and DeviceOperator.supports_mistral_fusions
-                and self.qk_nope_head_dim == self.qk_rope_head_dim == 64
-            ):
+            if decode_only and use_rope and self.qk_nope_head_dim == self.qk_rope_head_dim == 64:
                 fused = DeviceOperator.try_mistral_mla_query(q, log_positions, ssmax.s, ssmax.b, cos, sin)
                 if fused is not None:
                     return fused
@@ -539,8 +534,7 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
         # values once the model is compiled.
         self.log_positions: torch.Tensor | None = None
         self._enable_indexer_query_fusion = (
-            DeviceOperator.supports_mistral_fusions
-            and self.enable_sparse_li_c8
+            self.enable_sparse_li_c8
             and self.c8_k_cache_dtype == torch.float8_e4m3fn
             and self.qk_rope_head_dim == 64
             and self.ssmax is not None
