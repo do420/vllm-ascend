@@ -846,6 +846,15 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.qk_head_dim = kwargs["qk_head_dim"]
         self.v_head_dim = kwargs["v_head_dim"]
         self.q_proj = kwargs["q_proj"] if self.q_lora_rank is None else kwargs["q_b_proj"]
+        # Optional hook takes projected Q and returns content and prepared RoPE
+        # lanes before K absorption. The final argument marks decode-only work.
+        self.prepare_query_hook: (
+            Callable[
+                [torch.Tensor, torch.Tensor | None, torch.Tensor | None, bool],
+                tuple[torch.Tensor, torch.Tensor],
+            ]
+            | None
+        ) = None
         self.fused_qkv_a_proj = kwargs.get("fused_qkv_a_proj")
         self.kv_b_proj = kwargs["kv_b_proj"]
         self.o_proj = kwargs["o_proj"]
@@ -1526,7 +1535,9 @@ class AscendSFAImpl(MLAAttentionImpl):
             .view(-1, self.local_num_heads, self.qk_head_dim)
             .split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         )
+        return self._absorb_query(q_nope), q_pe
 
+    def _absorb_query(self, q_nope: torch.Tensor) -> torch.Tensor:
         if (
             q_nope.dtype in [torch.float16, torch.bfloat16]
             and hasattr(torch_npu, "npu_transpose_batchmatmul")
@@ -1550,78 +1561,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             ql_nope = torch.bmm(q_nope, self.W_UK_T)
             # Convert from (N, B, L) to (B, N, L)
             ql_nope = ql_nope.transpose(0, 1)
-        return ql_nope, q_pe
-
-    def _mistral_q_proj_and_k_up_proj(
-        self,
-        hidden_states: torch.Tensor,
-        cos: torch.Tensor | None = None,
-        sin: torch.Tensor | None = None,
-        *,
-        try_fused: bool = False,
-    ):
-        """Mistral Large 4 query path for the no-q-LoRA SFA contract.
-
-        RoPE precedes SSMax, preserving the upstream intermediate rounding.
-        SSMax scales the content lane before K absorption. NoPE layers append
-        the model's zero RoPE lane inside SSMax.
-        """
-        use_rope = bool(getattr(self, "mistral_use_rope", True))
-        projected_head_dim = self.qk_head_dim if use_rope else self.qk_nope_head_dim
-        q = self.q_proj(hidden_states)[0].view(-1, self.local_num_heads, projected_head_dim)
-
-        ssmax = getattr(self, "mistral_ssmax", None)
-        fused = None
-        if ssmax is not None:
-            log_positions = getattr(self, "mistral_log_positions", None)
-            if log_positions is None:
-                raise RuntimeError("Mistral Large 4 SFA query is missing log positions for SSMax.")
-            # The hook delivers the model's token-shaped buffer, which carries
-            # graph padding; q holds only the rows metadata describes. Those
-            # counts differ under PIECEWISE, where the runner hands attention
-            # the logical query length while the model runs on padded inputs.
-            # Only ever drop padding: a shorter buffer is a real misalignment
-            # and must not be silently truncated into a wrong scale.
-            if log_positions.shape[0] < q.shape[0]:
-                raise RuntimeError(
-                    f"Mistral Large 4 SFA query has {q.shape[0]} tokens but SSMax "
-                    f"was handed {log_positions.shape[0]} log positions."
-                )
-            if log_positions.shape[0] != q.shape[0]:
-                log_positions = log_positions[: q.shape[0]]
-            if try_fused and use_rope and self.qk_nope_head_dim == self.qk_rope_head_dim == 64:
-                fused = DeviceOperator.try_mistral_mla_query(q, log_positions, ssmax.s, ssmax.b, cos, sin)
-
-        if fused is None:
-            if use_rope and cos is not None and sin is not None:
-                q[..., self.qk_nope_head_dim :] = self.rope_single(q[..., self.qk_nope_head_dim :], cos, sin)
-            if ssmax is not None:
-                if use_rope:
-                    q = ssmax(q, log_positions)
-                else:
-                    q = ssmax(q, log_positions, out_head_dim=self.qk_head_dim)
-            elif not use_rope:
-                q = torch.nn.functional.pad(q, (0, self.qk_rope_head_dim))
-            q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-            if use_rope and cos is not None and sin is not None:
-                q_pe = q_pe.contiguous()
-        else:
-            q_nope, q_pe = fused
-        if (
-            q_nope.dtype in [torch.float16, torch.bfloat16]
-            and hasattr(torch_npu, "npu_transpose_batchmatmul")
-            and q_nope.shape[0] < TRANSPOSE_BMM_MAX_SUPPORTED_DIM
-        ):
-            ql_nope = torch_npu.npu_transpose_batchmatmul(
-                q_nope,
-                self.W_UK_T,
-                perm_x1=(1, 0, 2),
-                perm_x2=(0, 1, 2),
-                perm_y=(1, 0, 2),
-            )
-        else:
-            ql_nope = torch.bmm(q_nope.transpose(0, 1), self.W_UK_T).transpose(0, 1)
-        return ql_nope, q_pe
+        return ql_nope
 
     def _v_up_proj(self, x):
         if hasattr(torch_npu, "npu_transpose_batchmatmul"):
@@ -2359,13 +2299,11 @@ class AscendSFAImpl(MLAAttentionImpl):
                 assert k_hidden_states is not None and indexer_attn_metadata is not None
                 k_hidden_states = self.indexer.prepare_pcp_hidden(k_hidden_states, indexer_attn_metadata)
             self._start_o_proj_weight_gather()
-            if mistral_no_q_lora:
-                ql_nope, q_pe = self._mistral_q_proj_and_k_up_proj(
-                    hidden_states,
-                    cos,
-                    sin,
-                    try_fused=self._use_mistral_decode_fusion(attn_metadata),
-                )
+            prepare_query = self.prepare_query_hook
+            if prepare_query is not None:
+                decode_only = attn_metadata.num_prefills == 0 and attn_metadata.num_decode_tokens > 0
+                q_nope, q_pe = prepare_query(self.q_proj(q_c)[0], cos, sin, decode_only)
+                ql_nope = self._absorb_query(q_nope)
             else:
                 ql_nope, q_pe = self._q_proj_and_k_up_proj(q_c)
             if kv_outputs is not None:
@@ -2373,9 +2311,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                     kv_outputs = kv_outputs()
                 k_pe, k_nope = kv_outputs[:2]
                 knope_scale = kv_outputs[2] if len(kv_outputs) == 3 else None
-            # The Mistral query path applies its own rotation inside the
-            # projection, so it is not rotated again here.
-            if not mistral_no_q_lora and self.qk_rope_head_dim:
+            if prepare_query is None and self.qk_rope_head_dim:
                 q_pe = self.rope_single(q_pe, cos, sin)
             self._on_query_ready(ql_nope, q_pe, attn_metadata)
 

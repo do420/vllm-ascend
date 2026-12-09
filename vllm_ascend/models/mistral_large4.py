@@ -206,18 +206,18 @@ def adopt_shared_kv_skip(attn: nn.Module) -> None:
     setattr(impl, _SHARED_KV_SKIP_MARKER, True)
 
 
-def install_log_positions_hook(attn: nn.Module, impl: Any) -> None:
-    """Give *attn* the hook the MLA custom op calls with the step's positions.
+def install_log_positions_hook(attention: "AscendMistralMLAAttention", impl: Any) -> None:
+    """Install the hook the MLA custom op calls with the step's positions.
 
     Both scalable-softmax users need ``log(positions + 1)`` for the step: the
-    MLA query inside ``AscendSFAImpl``, and the indexer's own query. Neither
+    Mistral adapter's MLA query and the indexer's own query. Neither
     the Ascend attention contract nor the Ascend indexer signature carries it.
 
     It is delivered from inside ``mla_forward``, not from the model's
     ``forward``, and that placement is the whole point. The model forward is
     traced by ``torch.compile``: Dynamo collects a plain attribute write as a
     side effect and replays it *after* the compiled graph has already called
-    the op, so an impl fed from there reads the previous step's positions.
+    the op, so a query prepared with that state reads the previous step's positions.
     Every step but the first is then silently wrong — fluent output, flattened
     long-context attention — and the first raises, because nothing has been
     set at all. Carrying the tensor as an explicit op input is also what makes
@@ -228,7 +228,7 @@ def install_log_positions_hook(attn: nn.Module, impl: Any) -> None:
     def set_log_positions(log_positions: torch.Tensor) -> None:
         # The indexer backend is resolved per call rather than captured here:
         # the indexer builds its impl lazily, so it need not exist yet.
-        impl.mistral_log_positions = log_positions
+        attention._query_log_positions = log_positions
         backend = getattr(getattr(impl, "indexer", None), "impl", None)
         if isinstance(backend, AscendMistralIndexerBackend):
             backend.log_positions = log_positions
@@ -236,7 +236,7 @@ def install_log_positions_hook(attn: nn.Module, impl: Any) -> None:
     # Stored unbound on purpose, as in adopt_shared_kv_skip: the op looks the
     # hook up on the instance, which does not bind it, so it receives the
     # single argument the call site passes.
-    attn.set_log_positions = set_log_positions
+    attention.attn.set_log_positions = set_log_positions
 
 
 class AscendMistralMLAAttention(MistralMLAAttention):
@@ -323,6 +323,7 @@ class AscendMistralMLAAttention(MistralMLAAttention):
         self.ssmax = (
             SSMaxScaling(self.num_local_heads, tp_sharded=True) if getattr(config, "ssmax_scaling", False) else None
         )
+        self._query_log_positions: torch.Tensor | None = None
         self.fuse_rope_ssmax = False
         self.indexer = (
             AscendMistralIndexer(
@@ -380,11 +381,11 @@ class AscendMistralMLAAttention(MistralMLAAttention):
             sliding_window=sliding_window,
         )
         impl = self.attn.mla_attn.impl
-        impl.mistral_ssmax = self.ssmax
+        impl.prepare_query_hook = self._prepare_sfa_query
         impl.mistral_use_rope = spec.use_rope
         impl.mistral_shares_kv = spec.shares_kv
 
-        install_log_positions_hook(self.attn, impl)
+        install_log_positions_hook(self, impl)
 
         if _produces_topk_for_shared_layers(config, spec):
             if topk_indices_buffer is None:
@@ -395,6 +396,50 @@ class AscendMistralMLAAttention(MistralMLAAttention):
             # the producer whose next layer reuses it; otherwise the shared
             # model-wide buffer remains uninitialized when skip_topk reads it.
             impl.use_index_cache = True
+
+    def _prepare_sfa_query(
+        self,
+        projected_query: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+        decode_only: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Prepare the query lanes before SFA absorbs the content lane."""
+        use_rope = self.spec.use_rope
+        q = projected_query.view(-1, self.num_local_heads, self.qk_head_dim)
+        ssmax = self.ssmax
+        if ssmax is not None:
+            log_positions = self._query_log_positions
+            if log_positions is None:
+                raise RuntimeError("Mistral Large 4 SFA query is missing log positions for SSMax.")
+            # PIECEWISE can supply a padded buffer and only the logical query rows.
+            if log_positions.shape[0] < q.shape[0]:
+                raise RuntimeError(
+                    f"Mistral Large 4 SFA query has {q.shape[0]} tokens but SSMax "
+                    f"was handed {log_positions.shape[0]} log positions."
+                )
+            if log_positions.shape[0] != q.shape[0]:
+                log_positions = log_positions[: q.shape[0]]
+            if decode_only and use_rope and self.qk_nope_head_dim == self.qk_rope_head_dim == 64:
+                fused = DeviceOperator.try_mistral_mla_query(q, log_positions, ssmax.s, ssmax.b, cos, sin)
+                if fused is not None:
+                    return fused
+
+        # RoPE precedes SSMax to preserve the upstream intermediate rounding.
+        if use_rope and cos is not None and sin is not None:
+            rope = q[..., self.qk_nope_head_dim :]
+            q[..., self.qk_nope_head_dim :] = self.attn.mla_attn.impl.rope_single(rope, cos, sin)
+        if ssmax is not None:
+            if use_rope:
+                q = ssmax(q, log_positions)
+            else:
+                q = ssmax(q, log_positions, out_head_dim=self.qk_nope_head_dim + self.qk_rope_head_dim)
+        elif not use_rope:
+            q = torch.nn.functional.pad(q, (0, self.qk_rope_head_dim))
+        q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+        if use_rope and cos is not None and sin is not None:
+            q_pe = q_pe.contiguous()
+        return q_nope, q_pe
 
     def forward(
         self,
