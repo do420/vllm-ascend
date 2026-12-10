@@ -6,6 +6,7 @@ import threading
 from concurrent.futures import Executor, Future
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -22,7 +23,7 @@ worker = test_push_sending.worker
 
 class _InlineExecutor(Executor):
     def submit(self, fn, /, *args, **kwargs):
-        future = Future()
+        future: Future[Any] = Future()
         try:
             future.set_result(fn(*args, **kwargs))
         except BaseException as exc:
