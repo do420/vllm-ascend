@@ -3,6 +3,7 @@
 
 import ctypes
 import threading
+from concurrent.futures import Executor, Future
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -17,6 +18,23 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import Mooncak
 from .test_push_dcp import configure, metadata
 
 worker = test_push_sending.worker
+
+
+class _InlineExecutor(Executor):
+    def submit(self, fn, /, *args, **kwargs):
+        future = Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except BaseException as exc:
+            future.set_exception(exc)
+        return future
+
+
+@pytest.fixture
+def inline_push_executor(monkeypatch):
+    # The byte-layout matrix uses synchronous CPU copies and mock notifications.
+    # Test real thread scheduling separately in the delayed-source case below.
+    monkeypatch.setattr(push_worker, "ThreadPoolExecutor", lambda **_: _InlineExecutor())
 
 
 @pytest.fixture
@@ -72,6 +90,7 @@ def producers(worker, monkeypatch):
         obj.shutdown()
 
 
+@pytest.mark.usefixtures("inline_push_executor")
 @pytest.mark.parametrize(
     "p_dcp,d_dcp,p_tp,d_tp,p_pcp,d_pcp",
     [
@@ -193,14 +212,14 @@ def test_bilateral_chunks_copy_each_token_once(
             assert list(target) == expected
         previous = end
     assert len(writes) == len(set(writes)), "Replicas/chunks must not overwrite the same D byte twice"
-    # Concurrent Mock calls can lose call_count increments; inspect the recorded
-    # destinations instead, checking that every D rank is notified exactly once.
+    # Check that every D rank is notified exactly once.
     for sender in senders:
         assert sorted(call.args[0]["consumer_rank"] for call in sender._send_done.call_args_list) == [
             [0, pcp, tp] for pcp in range(d_pcp) for tp in range(d_tp)
         ]
 
 
+@pytest.mark.usefixtures("inline_push_executor")
 @pytest.mark.parametrize(
     "p_tp,d_tp,p_dcp,d_dcp,p_pcp,d_pcp",
     [
