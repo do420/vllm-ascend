@@ -596,6 +596,7 @@ class AscendSFAMetadata:
 
 
 M = TypeVar("M", bound=AscendSFAMetadata)
+KRoPEFusion = Callable[[torch.Tensor, torch.Tensor | None, torch.Tensor | None], torch.Tensor | None]
 
 
 def needs_pcp_kv_gather(attn_metadata: AscendSFAMetadata, is_decode_sharded: bool) -> bool:
@@ -906,6 +907,16 @@ class AscendSFAImpl(MLAAttentionImpl):
     o_proj_full_pools: ClassVar[dict[Any, torch.Tensor]] = {}
     o_proj_weight_switch_pool_key = "sfa_pcp_o_proj"
 
+    # Optional hooks installed per layer by the model adapter.
+    # The query hook takes projected Q and returns its lanes before K absorption.
+    prepare_query_hook: (
+        Callable[[torch.Tensor, torch.Tensor | None, torch.Tensor | None, bool], tuple[torch.Tensor, torch.Tensor]]
+        | None
+    ) = None
+    # None in the KV lane means this layer borrows the cache.
+    prepare_native_inputs_hook: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor | None]] | None = None
+    select_k_rope_fusion_hook: Callable[[AscendSFAMetadata, torch.dtype], KRoPEFusion | None] | None = None
+
     def __init__(
         self,
         num_heads: int,
@@ -933,15 +944,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.qk_head_dim = kwargs["qk_head_dim"]
         self.v_head_dim = kwargs["v_head_dim"]
         self.q_proj = kwargs["q_proj"] if self.q_lora_rank is None else kwargs["q_b_proj"]
-        # Optional hook takes projected Q and returns content and prepared RoPE
-        # lanes before K absorption. The final argument marks decode-only work.
-        self.prepare_query_hook: (
-            Callable[
-                [torch.Tensor, torch.Tensor | None, torch.Tensor | None, bool],
-                tuple[torch.Tensor, torch.Tensor],
-            ]
-            | None
-        ) = None
         self.fused_qkv_a_proj = kwargs.get("fused_qkv_a_proj")
         self.kv_b_proj = kwargs["kv_b_proj"]
         self.o_proj = kwargs["o_proj"]
@@ -951,7 +953,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         # they do not need an upstream dense-MHA prefill backend.
         if self.qk_rope_head_dim == 0:
             self.supports_dense_mha_prefill = False
-        self.kv_a_proj_with_mqa = kwargs.get("kv_a_proj_with_mqa")
         self.kv_a_layernorm = kwargs.get("kv_a_layernorm")
         self.q_a_layernorm = kwargs.get("q_a_layernorm")
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -1539,6 +1540,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         # all sparse-C8-SFA layers use custom_kv_rmsnorm_rope instead.
         if self.enable_sparse_sfa_c8:
             assert self.kv_a_layernorm is not None
+            select_fusion = self.select_k_rope_fusion_hook
+            try_fused_k_rope = select_fusion(attn_metadata, self.c8_cache_dtype) if select_fusion is not None else None
             return custom_kv_rmsnorm_rope(
                 kv_no_split,
                 self.kv_a_layernorm.weight,
@@ -1549,7 +1552,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 epsilon=self.kv_a_layernorm.variance_epsilon,
                 dst_type=self.c8_cache_dtype,
                 tile_size=self.sfa_qsfa_tile_size,
-                try_fused_k_rope=self._use_mistral_decode_fusion(attn_metadata, graph_only=True),
+                try_fused_k_rope=try_fused_k_rope,
                 use_rope=self.use_rope,
             )
 
@@ -1565,16 +1568,6 @@ class AscendSFAImpl(MLAAttentionImpl):
             cache_mode=cache_mode,
         )
         return None, None
-
-    def _use_mistral_decode_fusion(self, attn_metadata, *, graph_only: bool = False) -> bool:
-        # K RoPE's eager dispatch costs more than the native op, so only
-        # amortize it inside FULL graphs.
-        return (
-            getattr(self, "mistral_use_rope", False)
-            and attn_metadata.num_prefills == 0
-            and attn_metadata.num_decode_tokens > 0
-            and (not graph_only or get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL)
-        )
 
     # Return `ql_nope`, `q_pe`
     def _q_proj_and_k_up_proj(self, x):
@@ -2248,15 +2241,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             self._on_kv_cache_written(kv_cache, attn_metadata)
         # native
         else:
-            mistral_no_q_lora = self.q_lora_rank is None and hasattr(self, "mistral_use_rope")
-            if mistral_no_q_lora:
-                q_c = hidden_states
-                shares_kv = bool(getattr(self, "mistral_shares_kv", False))
-                if not shares_kv:
-                    assert self.kv_a_proj_with_mqa is not None
-                    kv_no_split = self.kv_a_proj_with_mqa(hidden_states)[0]
-                    if not self.mistral_use_rope:
-                        kv_no_split = torch.nn.functional.pad(kv_no_split, (0, self.qk_rope_head_dim))
+            if self.prepare_native_inputs_hook is not None:
+                q_c, kv_no_split = self.prepare_native_inputs_hook(hidden_states)
             else:
                 assert self.fused_qkv_a_proj is not None, "q lora is required for DSA."
                 qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
@@ -2278,7 +2264,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 self.layerwise_kv_cache_hook.wait_for_layer(layer_name)
 
             kv_outputs: Callable[[], tuple] | tuple | None
-            if mistral_no_q_lora and shares_kv:
+            if kv_no_split is None:
                 # A sharing layer reads the latent cache its neighbour owns, so
                 # it must neither recompute KV nor write the cache itself. It
                 # still reaches the written hook below.
@@ -2457,22 +2443,12 @@ def custom_kv_rmsnorm_rope(
     epsilon: float = 1e-5,
     dst_type: torch.dtype | int = torch.float8_e4m3fn,
     tile_size: int = SFA_QSFA_TILE_SIZE,
-    try_fused_k_rope: bool = False,
+    try_fused_k_rope: KRoPEFusion | None = None,
     use_rope: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     rms_in, rope_in = kv.split([kv_lora_rank, qk_rope_head_dim], dim=-1)
     k_nope, _ = torch_npu.npu_rms_norm(rms_in, gamma, epsilon=epsilon)
-    k_rope = None
-    # The fused kernel applies the rotation itself, so it stays out of the way
-    # of a layer that must not rotate at all.
-    if (
-        try_fused_k_rope
-        and use_rope
-        and kv_lora_rank == 512
-        and qk_rope_head_dim == 64
-        and dst_type == torch.float8_e4m3fn
-    ):
-        k_rope = DeviceOperator.try_mistral_mla_key_rope(kv, cos, sin)
+    k_rope = try_fused_k_rope(kv, cos, sin) if try_fused_k_rope is not None and use_rope else None
     if k_rope is None:
         k_rope = torch_npu.npu_interleave_rope(rope_in, cos, sin) if qk_rope_head_dim and use_rope else rope_in
 
