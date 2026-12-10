@@ -239,6 +239,7 @@ def test_real_config_runner_patterns_stay_in_sync():
     # nightly pool out of the weekly allowlist.
     nightly = _load_real_config("nightly_config.yaml").get("allowed_runner_patterns")
     weekly = _load_real_config("weekly_config.yaml").get("allowed_runner_patterns")
+    assert isinstance(nightly, list) and isinstance(weekly, list)
     nightly_only = "^linux-aarch64-a2b3-nightly-fed-[0-9]+$"
     assert [pattern for pattern in nightly if pattern != nightly_only] == weekly
 
