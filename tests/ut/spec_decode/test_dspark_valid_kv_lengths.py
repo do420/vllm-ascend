@@ -138,6 +138,7 @@ def test_dummy_replay_uses_dp_agreed_request_count(monkeypatch, padded):
     spec.max_num_tokens = 20
     spec.arange_np = np.arange(6, dtype=np.int32)
     spec.replicated_pcp = False
+    spec.pcp_manager = None
     spec.enable_adaptive_verification = False
     spec._group_causal = False
     spec.vllm_config = SimpleNamespace(parallel_config=object())
