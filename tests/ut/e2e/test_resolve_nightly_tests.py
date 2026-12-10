@@ -235,11 +235,12 @@ def test_real_config_runner_patterns_compile(config_name: str):
 
 
 def test_real_config_runner_patterns_stay_in_sync():
-    # The two configs duplicate the pattern list on purpose (per-file
-    # allowlists); this lock keeps them from drifting apart silently.
+    # Keep the shared patterns in sync while keeping the dedicated A2
+    # nightly pool out of the weekly allowlist.
     nightly = _load_real_config("nightly_config.yaml").get("allowed_runner_patterns")
     weekly = _load_real_config("weekly_config.yaml").get("allowed_runner_patterns")
-    assert nightly == weekly
+    nightly_only = "^linux-aarch64-a2b3-nightly-fed-[0-9]+$"
+    assert [pattern for pattern in nightly if pattern != nightly_only] == weekly
 
 
 @pytest.mark.parametrize("config_name", ["nightly_config.yaml", "weekly_config.yaml"])
