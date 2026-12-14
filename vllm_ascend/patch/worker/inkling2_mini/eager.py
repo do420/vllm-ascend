@@ -10,7 +10,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from vllm.distributed import tensor_model_parallel_all_reduce
-from vllm.v1.attention.backend import AttentionMetadataBuilder
+from vllm.config import CUDAGraphMode
+from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
 
 from .paged import decode as paged_decode
 from .paged import write_kv
@@ -174,6 +175,31 @@ class MetadataBuilder(AttentionMetadataBuilder):
         )
 
 
+class FullDecodeMetadataBuilder(MetadataBuilder):
+    @classmethod
+    def get_cudagraph_support(cls, vllm_config, kv_cache_spec):
+        # The initial graph path is limited to two uniform requests.
+        config = vllm_config
+        spec = config.speculative_config
+        width = 1 if spec is None else 1 + spec.num_speculative_tokens
+        if (
+            config.model_config.max_model_len <= 139264
+            and config.scheduler_config.max_num_seqs * width <= 16
+            and (spec is None or spec.enforce_eager)
+        ):
+            return AttentionCGSupport.UNIFORM_BATCH
+        return AttentionCGSupport.NEVER
+
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.graph_context = vllm_config.model_config.max_model_len
+
+    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        metadata.graph_context = self.graph_context
+        return metadata
+
+
 class AttentionMetadata(SimpleNamespace):
     @cached_property
     def lengths(self):
@@ -191,7 +217,13 @@ def conv_metadata_build(self, common_prefix_len, common_attn_metadata, fast_buil
     starts = common.query_start_loc.to(torch.int32)
     rows = torch.arange(common.slot_mapping.numel(), device=starts.device)
     request = torch.searchsorted(starts[1:], rows, right=True).clamp_max(common.num_reqs - 1)
-    return InklingSconvMetadata(common.block_table_tensor, common.slot_mapping, request.int(), starts[request].int())
+    count = rows.numel()
+    self.seq_idx_buffer[:count].copy_(request)
+    self.query_start_buffer[:count].copy_(starts[request])
+    return InklingSconvMetadata(
+        common.block_table_tensor, common.slot_mapping,
+        self.seq_idx_buffer[:count], self.query_start_buffer[:count],
+    )
 
 
 def attention(self, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, tau, output, pass_idx=0):
@@ -236,8 +268,11 @@ def attention(self, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, ta
     block_size = kc.shape[1]
     write_kv(k, v, kc, vc, slots)
     window = self.sliding_window if self.is_local else 0
-    context = max(md.upper_bound, default=0)
-    if (
+    full_graph = get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+    context = md.graph_context if full_graph else max(md.upper_bound, default=0)
+    if full_graph:
+        assert q.shape[0] <= 16 and self.head_dim == 128
+    if full_graph or (
         q.shape[0] <= 16
         and self.head_dim == 128
         and 0 < (min(context, window) if window else context) <= 8192
@@ -366,7 +401,15 @@ def install(loop):
 
     attn.Inkling2Attention._attention = attention
     attn.Inkling2Attention.process_weights_after_loading = lambda self: None
-    attn.Inkling2AttentionBackend.get_builder_cls = staticmethod(lambda: MetadataBuilder)
+    attn.Inkling2AttentionBackend.get_builder_cls = staticmethod(lambda: FullDecodeMetadataBuilder)
+    class Inkling2FullDecodeImpl(attn.Inkling2AttentionBackend.get_impl_cls()):
+        @staticmethod
+        def update_graph_params(*args, **kwargs):
+            # The Triton kernels read replay inputs from persistent device buffers.
+            # There are no external attention task handles to update.
+            pass
+
+    attn.Inkling2AttentionBackend.get_impl_cls = staticmethod(lambda: Inkling2FullDecodeImpl)
     attn.linear = linear
     attn.use_qkv_bmm = lambda *args: False
     InklingSconvMetadataBuilder.build = conv_metadata_build

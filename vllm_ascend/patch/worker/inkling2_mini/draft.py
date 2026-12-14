@@ -127,8 +127,8 @@ def draft_attention(self, positions, x, rotary_cache):
     if md is None:
         return linear(out, self.o_proj.weight)
     self._write_kv(k.unflatten(-1, (-1, self.head_dim)), v.unflatten(-1, (-1, self.head_dim)), md.slots[: q.shape[0]])
-    kc, vc = self.attn.kv_cache.transpose(1, 2).split(self.head_dim, dim=-1)
-    block = kc.shape[1]
+    cache = self.attn.kv_cache.transpose(1, 2)
+    block = cache.shape[1]
     repeats = self.num_heads // self.num_kv_heads
     for req, length in enumerate(md.lengths[: q.shape[0] // self.block]):
         if length <= 0:
@@ -140,13 +140,14 @@ def draft_attention(self, positions, x, rotary_cache):
         pages = md.blocks[req, first_page : (length + block - 1) // block].long()
         first_offset = first % block
         end_offset = first_offset + length - first
+        # Select pages before splitting so the NPU only slices the selected KV.
+        selected = cache.index_select(0, pages).flatten(0, 1)[first_offset:end_offset]
         keys, values = (
-            cache.index_select(0, pages)
-            .flatten(0, 1)[first_offset:end_offset]
+            kv
             .repeat_interleave(repeats, dim=1)
             .transpose(0, 1)
             .float()
-            for cache in (kc, vc)
+            for kv in selected.split(self.head_dim, dim=-1)
         )
         query = q[start:end].unflatten(-1, (-1, self.head_dim)).transpose(0, 1).float()
         scores = torch.bmm(query, keys.transpose(1, 2)) * self.head_dim**-0.5

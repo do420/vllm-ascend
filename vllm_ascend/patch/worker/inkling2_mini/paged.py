@@ -97,26 +97,36 @@ def _decode_part(
     position = tl.load(positions + row)
     slot = tl.load(slots + row)
     first = tl.maximum(position - WINDOW + 1, 0) if WINDOW else 0
-    key_pos = first + split * TILE_K + tl.arange(0, TILE_K)
-    valid = (slot >= 0) & (key_pos <= position)
-    page = tl.load(blocks + request * table_stride + key_pos // PAGE, valid, 0).to(tl.int64)
     channel = tl.arange(0, WIDTH)
-    addresses = page * k0 + (key_pos % PAGE) * k1 + (head // REPEATS) * k2
-    cache_offset = addresses[:, None] + channel[None, :] * k3
-    keys = tl.load(key_cache + cache_offset, valid[:, None], 0).to(tl.float32)
     query_vec = tl.load(q + row * q0 + head * q1 + channel * q2).to(tl.float32)
-    distance = position - key_pos
-    bias = tl.load(relative + row * r0 + head * r1 + distance * r2, valid & (distance < REL), 0).to(tl.float32)
-    score = tl.sum(keys * query_vec[None, :], axis=1) * SCALE + bias
-    score = tl.where(valid, score, -1.0e30)
-    maximum = tl.max(score, axis=0)
-    weight = tl.where(valid, tl.exp(score - maximum), 0.0)
-    values = tl.load(value_cache + cache_offset, valid[:, None], 0).to(tl.float32)
-    mixed = tl.sum(weight[:, None] * values, axis=0)
+    maximum = tl.full((), -1.0e30, tl.float32)
+    denom = tl.full((), 0.0, tl.float32)
+    mixed = tl.full((WIDTH,), 0.0, tl.float32)
+    last = tl.where(slot >= 0, position + 1, first)
+    # The graph fixes the number of programs. Each program advances through
+    # live tiles using the position read from the replay input buffer.
+    for tile_start in range(first + split * TILE_K, last, SPLITS * TILE_K):
+        key_pos = tile_start + tl.arange(0, TILE_K)
+        valid = key_pos < last
+        page = tl.load(blocks + request * table_stride + key_pos // PAGE, valid, 0).to(tl.int64)
+        addresses = page * k0 + (key_pos % PAGE) * k1 + (head // REPEATS) * k2
+        cache_offset = addresses[:, None] + channel[None, :] * k3
+        keys = tl.load(key_cache + cache_offset, valid[:, None], 0).to(tl.float32)
+        distance = position - key_pos
+        bias = tl.load(relative + row * r0 + head * r1 + distance * r2, valid & (distance < REL), 0).to(tl.float32)
+        score = tl.sum(keys * query_vec[None, :], axis=1) * SCALE + bias
+        score = tl.where(valid, score, -1.0e30)
+        new_maximum = tl.maximum(maximum, tl.max(score, axis=0))
+        rescale = tl.exp(maximum - new_maximum)
+        weight = tl.where(valid, tl.exp(score - new_maximum), 0.0)
+        values = tl.load(value_cache + cache_offset, valid[:, None], 0).to(tl.float32)
+        mixed = mixed * rescale + tl.sum(weight[:, None] * values, axis=0)
+        denom = denom * rescale + tl.sum(weight, axis=0)
+        maximum = new_maximum
     part = parts + (query * SPLITS + split) * (WIDTH + 2)
     tl.store(part + channel, mixed)
     tl.store(part + WIDTH, maximum)
-    tl.store(part + WIDTH + 1, tl.sum(weight, axis=0))
+    tl.store(part + WIDTH + 1, denom)
 
 
 @triton.jit
@@ -159,7 +169,7 @@ def decode(
 ):
     rows, heads, width = q.shape
     tile = 64
-    splits = triton.cdiv(min(context, window) if window else context, tile)
+    splits = min(128, triton.cdiv(min(context, window) if window else context, tile))
     parts = torch.empty((rows * heads, splits, width + 2), device=q.device, dtype=torch.float32)
     _decode_part[(rows * heads, splits)](
         q,
