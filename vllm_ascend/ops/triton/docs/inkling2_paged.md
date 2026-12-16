@@ -1,4 +1,4 @@
-# Inkling 2 Mini paged KV write
+# Inkling 2 Mini paged KV write and decode
 
 ## Description
 
@@ -22,9 +22,8 @@
 The cache views share their shape and strides. Both native offset-major and
 transposed head-major allocations can be passed as logical offset-major views.
 Every valid destination is unique within the call. The model selects the kernel
-for batches of up to 16 rows with 128 channels per head. The attention
-calculation continues to consume the current K/V tensors directly and gathers
-only its prefix from the cache.
+for batches of up to 16 rows with 128 channels per head. Tiled attention
+consumes current K/V tensors directly and gathers its prefix from the cache.
 
 ## Origin and Differences
 
@@ -36,4 +35,23 @@ only its prefix from the cache.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_inkling2_cache.py -k write_kv
+```
+
+## Paged decode
+
+In single-query decode, the first kernel reads each request's global or
+sliding-window keys directly through its page table. Each 64-key tile computes
+FP32 score maxima, exponential sums, and weighted values. A second kernel
+combines the partial results using a shared softmax maximum and includes the
+attention sink in the denominator. Relative-position logits use the same
+BF16 projection result as tiled attention, and the model applies the gate
+to the FP32 output.
+
+The model uses this path for decode batches eligible for the paged KV write
+with up to 8192 active keys per request. Prefill and longer decode use tiled
+attention. The tile count is rounded to a power of two to limit Triton
+specializations across context lengths.
+
+```bash
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_inkling2_paged.py
 ```
