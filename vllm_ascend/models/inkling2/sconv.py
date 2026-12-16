@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import torch
 from torch.nn import functional as F
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.forward_context import get_forward_context
 from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState, InklingSconvBackend
 from vllm.v1.attention.backend import AttentionMetadata, AttentionMetadataBuilder
 
@@ -51,13 +53,36 @@ def request_write_indices(mappings, start, end):
     counts = valid.sum(dim=1).tolist()
     active = rows.split(counts)
     targets = slots[groups, rows].split(counts)
-    return dict(zip(unique, zip(active, targets, strict=True), strict=True))
+    return RequestPages(zip(unique, zip(active, targets, strict=True), strict=True))
+
+
+class RequestPages(dict):
+    """Reuse physical indices only within this request and forward pass."""
+
+    def __init__(self, mappings):
+        super().__init__(mappings)
+        self.reads = {}
+        self.writes = {}
+
+    def write(self, mapping, size):
+        key = (mapping, size)
+        if key not in self.writes:
+            rows, slots = self[mapping]
+            self.writes[key] = rows, slots // size, slots % size
+        return self.writes[key]
+
+    def read(self, table, request, size, first, end):
+        key = (table, request, size, first, end)
+        if key not in self.reads:
+            pos = torch.arange(first, end, device=table.device)
+            self.reads[key] = table[request, pos // size], pos % size
+        return self.reads[key]
 
 
 class SplitVisitCache(dict):
     """Attention and short convolution each address their own manager's pages."""
 
-    def __init__(self, owner, md, state, conv_md, request, indices, offset):
+    def __init__(self, owner, md, state, conv_md, request, indices, offset, *, prefix=None):
         super().__init__()
         self.state = state
         self.attention = owner.kv_cache if md is not None else None
@@ -67,32 +92,28 @@ class SplitVisitCache(dict):
             # Keep token-major views so reads and writes use the same slot arithmetic.
             self.attention = tuple(tensor.transpose(1, 2) for tensor in self.attention)
         key, value = self.attention
-        self.kv_indices = self._write_indices(indices[md.slot_mapping], key.shape[1])
-        self.conv_indices = self._write_indices(indices[conv_md.slot_mapping], state.cache_block_size)
+        self.kv_indices = indices.write(md.slot_mapping, key.shape[1])
+        self.conv_indices = indices.write(conv_md.slot_mapping, state.cache_block_size)
         if offset:
             window = owner.sliding_window
             first = max(0, offset - window + 1) if window is not None else 0
-            pos = torch.arange(first, offset, device=key.device)
-            block_size = key.shape[1]
-            blocks = md.block_tables[request, pos // block_size]
+            blocks, cols = indices.read(md.block_tables, request, key.shape[1], first, offset)
             for name, tensor in (("key", key), ("value", value)):
-                self[name] = tensor[blocks, pos % block_size]
+                self[name] = tensor[blocks, cols]
 
             taps = state.sliding_window - 1
             count = min(offset, taps)
             if count:
-                pos = torch.arange(offset - count, offset, device=key.device)
-                block_size = state.cache_block_size
-                blocks = conv_md.block_table[request, pos // block_size]
-                previous = state.kv_cache[blocks, :, pos % block_size]
+                blocks, cols = indices.read(
+                    conv_md.block_table, request, state.cache_block_size, offset - count, offset
+                )
+                previous = state.kv_cache[blocks, :, cols]
+                if prefix is not None:
+                    prefix[-count:].copy_(previous)
+                    return
                 for name, (begin, width) in zip(STREAMS, state.stream_ranges, strict=True):
                     rows = previous[..., begin : begin + width].flatten(1)
                     self[name] = F.pad(rows, (0, 0, taps - count, 0))
-
-    @staticmethod
-    def _write_indices(indices, block_size):
-        active, slots = indices
-        return active, slots // block_size, slots % block_size
 
     def write_kv(self, k, v):
         if self.attention is not None:
@@ -107,6 +128,58 @@ class SplitVisitCache(dict):
             cache = self.state.kv_cache[..., begin : begin + width]
             rows = x.reshape(len(x), self.state.num_kv_heads, width)
             cache[blocks, :, offsets] = rows[active]
+
+
+class GraphVisitCache:
+    """Gather live prefixes into stable buffers before replaying convolution."""
+
+    def __init__(self, owner, state, requests, indices, positions):
+        self.owner, self.state = owner, state
+        self.requests, self.indices, self.positions = requests, indices, positions
+        self.caches = []
+        self.streams = {}
+        self.prefix = state.kv_cache.new_empty(
+            (len(indices), state.sliding_window - 1, state.num_kv_heads, state.kv_cache.shape[-1])
+        )
+        self._load(self.prefix)
+
+    @eager_break_during_capture
+    def _load(self, prefix):
+        meta = get_forward_context().attn_metadata
+        self.caches.clear()
+        prefix.zero_()
+        for row, (req, rows, offset, indices) in enumerate(self.requests):
+            cache = SplitVisitCache(
+                self.owner,
+                meta[self.owner.layer_name],
+                self.state,
+                meta[self.state.prefix],
+                req,
+                indices,
+                offset,
+                prefix=prefix[row],
+            )
+            self.caches.append((rows, offset, cache))
+
+    def history(self, name, x):
+        begin, width = self.state.stream_ranges[STREAMS.index(name)]
+        self.streams[name] = x.view(len(x), self.state.num_kv_heads, width)
+        history = self.prefix[..., begin : begin + width].reshape(-1, x.shape[-1])
+        return torch.cat((x, history))[self.indices].float()
+
+    def commit(self):
+        # Pack in the upstream stream order, leaving page padding untouched.
+        self._write(torch.cat([self.streams[name] for name in STREAMS], dim=-1))
+        self.streams.clear()
+        self.prefix = None
+
+    @eager_break_during_capture
+    def _write(self, values):
+        target = self.state.kv_cache[..., : values.shape[-1]]
+        for rows, _, cache in self.caches:
+            active, blocks, offsets = cache.conv_indices
+            target[blocks, :, offsets] = values[rows][active]
+        self.caches.clear()
 
 
 def short_conv(x, taps):
@@ -129,6 +202,12 @@ def conv_history(x, cache, name, width):
 
 
 def static_conv(x, weights, cache, name):
+    if isinstance(cache, GraphVisitCache):
+        history = cache.history(name, x)
+        total = x.float()
+        for lag in reversed(range(weights.shape[-1])):
+            total = total + history[:, lag] * weights[:, 0, -1 - lag].float()
+        return (total / math.sqrt(weights.shape[-1] + 1)).to(x.dtype)
     history = conv_history(x, cache, name, weights.shape[-1])
     return short_conv(history, weights)[-len(x) :]
 
@@ -139,9 +218,11 @@ def kv_conv(x, source, weights, prefix, head_dim, cache):
     static = weights[prefix + ".static_w"].float()
     width = static.shape[0]
     dynamic = F.linear(source, weights[prefix + ".weight_proj"]).reshape(len(x), -1, width)
-    history = conv_history(x, cache, prefix, width).float()
+    graph = isinstance(cache, GraphVisitCache)
+    history = cache.history(prefix, x) if graph else conv_history(x, cache, prefix, width).float()
     total = x.float()
     for lag in range(width):
         taps = static[lag] + dynamic[:, :, lag].float().repeat_interleave(head_dim, -1)
-        total = total + taps * history[width - 1 - lag : width - 1 - lag + len(x)]
+        previous = history[:, lag] if graph else history[width - 1 - lag : width - 1 - lag + len(x)]
+        total = total + taps * previous
     return (total / math.sqrt(2 * width + 1)).bfloat16()
