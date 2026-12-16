@@ -97,13 +97,13 @@ class AscendInkling2Attention(nn.Module):
         kc, vc = owner.kv_cache
         if owner.impl.use_bnsd_kv_cache:
             kc, vc = kc.transpose(1, 2), vc.transpose(1, 2)
-        count = md.num_actual_tokens
+        count = len(q) if cache.graph_context else md.num_actual_tokens
         if count:
             write_kv(k[:count], v[:count], kc, vc, md.slot_mapping[:count])
         window = owner.sliding_window or 0
-        context = max(md.seq_lens_list, default=0)
+        context = cache.graph_context or max(md.seq_lens_list, default=0)
         active_keys = min(context, window) if window else context
-        if (
+        if cache.graph_context or (
             count
             and md.attn_state == AscendAttentionState.DecodeOnly
             and md.max_query_len == 1
