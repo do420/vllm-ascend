@@ -5,10 +5,12 @@ import math
 
 import torch
 import torch.nn.functional as F
+from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.ir.ops import rms_norm
+from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_config import is_950
@@ -81,6 +83,7 @@ class AscendInkling2LoopModel(AscendInkling2Model):
             visit: (i, p) for i in range(config.num_hidden_layers) for p, visit in enumerate(config.layer_visit_ids(i))
         }
         self.layer_visits = tuple(visits[v] for v in range(config.num_layer_visits))
+        self.aux_hidden_state_layers: tuple[int, ...] = ()
 
         for visit_id, (layer_id, _) in enumerate(self.layer_visits):
             self.layers[layer_id].register_visit(config, visit_id)
@@ -125,16 +128,22 @@ class AscendInkling2LoopModel(AscendInkling2Model):
     def _run_visits(self, inputs_embeds, cache, offset):
         blocks = [inputs_embeds]
         prelude, bank = blocks, None
-        for i, p in self.layer_visits:
+        features = []
+        for visit, (i, p) in enumerate(self.layer_visits):
             if i == self.core_layers.start:
                 if p == 0:
                     prelude = blocks
                 else:
                     bank = blocks[len(prelude) :]
                     blocks = prelude
+            if visit in self.aux_hidden_state_layers:
+                features.append(blocks[-1])
             blocks = self._run_layer(i, blocks, bank if p else None, cache(i, p), offset)
         last = block_mix(blocks, self.common["attn_res.output_query"])[0]
-        return rms_norm(last.float(), self.common["norm.weight"].float(), self.cfg["rms_norm_eps"]).bfloat16()
+        hidden = rms_norm(last.float(), self.common["norm.weight"].float(), self.cfg["rms_norm_eps"]).bfloat16()
+        if self.aux_hidden_state_layers:
+            return hidden, [*features, hidden]
+        return hidden
 
     def forward(self, positions, inputs_embeds):
         context = get_forward_context()
@@ -184,6 +193,7 @@ class AscendInkling2LoopModel(AscendInkling2Model):
         mappings = [meta[name].slot_mapping for name in self.cache_names] if md is not None else []
         boundaries = md.actual_seq_lengths_q if md is not None else [len(inputs_embeds)]
         outputs = []
+        features_by_visit = [[] for _ in self.aux_hidden_state_layers]
         start = 0
         for request, end in enumerate(boundaries):
             if md is not None:
@@ -201,12 +211,37 @@ class AscendInkling2LoopModel(AscendInkling2Model):
                 conv_md = meta[state.prefix] if md else None
                 return SplitVisitCache(owner, attn_md, state, conv_md, request, indices, offset)
 
-            outputs.append(self._run_visits(inputs_embeds[start:end], visit_cache, offset))
+            result = self._run_visits(inputs_embeds[start:end], visit_cache, offset)
+            if features_by_visit:
+                result, features = result
+                for rows, feature in zip(features_by_visit[:-1], features[:-1], strict=True):
+                    rows.append(feature)
+            outputs.append(result)
             start = end
         if start < len(inputs_embeds):
-            outputs.append(inputs_embeds.new_zeros((len(inputs_embeds) - start, self.cfg["hidden_size"])))
-        return torch.cat(outputs)
+            padding = inputs_embeds.new_zeros((len(inputs_embeds) - start, self.cfg["hidden_size"]))
+            outputs.append(padding)
+            for rows in features_by_visit[:-1]:
+                rows.append(padding)
+        hidden = torch.cat(outputs)
+        if features_by_visit:
+            return hidden, [*(torch.cat(rows) for rows in features_by_visit[:-1]), hidden]
+        return hidden
 
 
-class AscendInkling2LoopForConditionalGeneration(AscendInkling2ForConditionalGeneration):
+class AscendInkling2LoopForConditionalGeneration(AscendInkling2ForConditionalGeneration, SupportsEagle3):
     model_cls = AscendInkling2LoopModel
+
+    def get_language_model(self) -> nn.Module:
+        return self
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        layers = tuple(layers)
+        final_visit = len(self.model.layer_visits)
+        if layers and (layers != tuple(sorted(set(layers))) or layers[0] < 0 or layers[-1] != final_visit):
+            raise ValueError("Inkling2 auxiliary layers must be ordered visit boundaries ending at the final norm")
+        self.model.aux_hidden_state_layers = layers
+
+    def get_dspark_lm_head_weight(self) -> torch.Tensor:
+        """Materialize the BF16 matrix used by the draft's base and recurrent heads."""
+        return self.lm_head.weight.detach().bfloat16()
