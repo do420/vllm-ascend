@@ -11,9 +11,12 @@ from vllm.distributed import divide, get_tp_group, tensor_model_parallel_all_red
 from vllm.forward_context import get_forward_context
 from vllm.ir.ops import rms_norm
 
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
+
 from .sconv import GraphVisitCache, PagedVisitCache, kv_conv
 
 _MAX_SCORE_ELEMENTS = 32 * 1024 * 1024
+_MAX_PAGED_DECODE_KEYS = 8192
 
 
 def clip_norm(x, threshold, scale=1):
@@ -87,7 +90,7 @@ class AscendInkling2Attention(nn.Module):
 
     @eager_break_during_capture
     def _paged_into(self, cache, q, k, v, r, projection, sink, out):
-        from vllm_ascend.ops.triton.inkling2_paged import write_kv
+        from vllm_ascend.ops.triton.inkling2_paged import decode, write_kv
 
         owner = cache.owner
         md = get_forward_context().attn_metadata[owner.layer_name]
@@ -98,6 +101,33 @@ class AscendInkling2Attention(nn.Module):
         if count:
             write_kv(k[:count], v[:count], kc, vc, md.slot_mapping[:count])
         window = owner.sliding_window or 0
+        context = max(md.seq_lens_list, default=0)
+        active_keys = min(context, window) if window else context
+        if (
+            count
+            and md.attn_state == AscendAttentionState.DecodeOnly
+            and md.max_query_len == 1
+            and 0 < active_keys <= _MAX_PAGED_DECODE_KEYS
+        ):
+            relative = (r.float() @ projection.float()).bfloat16()
+            decode(
+                q[:count],
+                relative[:count],
+                sink[:count],
+                kc,
+                vc,
+                cache.positions[:count],
+                md.slot_mapping[:count],
+                cache.requests[:count],
+                md.block_tables,
+                context,
+                window,
+                q.shape[-1] ** -0.5,
+                out[:count].flatten(1),
+            )
+            out[count:].zero_()
+            return
+
         # Tiled prefill reads only the prefix. Current rows may have no
         # physical slot when the scheduler already evicted their window.
         start = 0
