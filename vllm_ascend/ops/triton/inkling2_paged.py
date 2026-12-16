@@ -92,6 +92,7 @@ def _decode_part_kernel(
     REL: tl.constexpr,
     WINDOW: tl.constexpr,
     SPLITS: tl.constexpr,
+    STRIDED: tl.constexpr,
     TILE_K: tl.constexpr,
     SCALE: tl.constexpr,
 ):
@@ -102,26 +103,35 @@ def _decode_part_kernel(
     position = tl.load(positions_ptr + row)
     slot = tl.load(slots_ptr + row)
     first = tl.maximum(position - WINDOW + 1, 0) if WINDOW else 0
-    key_pos = first + split * TILE_K + tl.arange(0, TILE_K)
-    valid = (request >= 0) & (slot >= 0) & (key_pos <= position)
-    page = tl.load(blocks_ptr + request * table_stride + key_pos // PAGE, valid, 0).to(tl.int64)
     channel = tl.arange(0, WIDTH)
-    addresses = page * k0 + (key_pos % PAGE) * k1 + (head // REPEATS) * k2
-    cache_offset = addresses[:, None] + channel[None, :] * k3
-    keys = tl.load(key_cache_ptr + cache_offset, valid[:, None], 0).to(tl.float32)
     query_vec = tl.load(q_ptr + row * q0 + head * q1 + channel * q2).to(tl.float32)
-    distance = position - key_pos
-    bias = tl.load(relative_ptr + row * r0 + head * r1 + distance * r2, valid & (distance < REL), 0).to(tl.float32)
-    score = tl.sum(keys * query_vec[None, :], axis=1) * SCALE + bias
-    score = tl.where(valid, score, -1.0e30)
-    maximum = tl.max(score, axis=0)
-    weight = tl.where(valid, tl.exp(score - maximum), 0.0)
-    values = tl.load(value_cache_ptr + cache_offset, valid[:, None], 0).to(tl.float32)
-    mixed = tl.sum(weight[:, None] * values, axis=0)
+    begin = first + split * TILE_K
+    end = position + 1 if STRIDED else begin + 1
+    maximum = tl.full((), -1.0e30, tl.float32)
+    total = tl.full((), 0.0, tl.float32)
+    mixed = tl.full((WIDTH,), 0.0, tl.float32)
+    for tile in range(begin, end, SPLITS * TILE_K):
+        key_pos = tile + tl.arange(0, TILE_K)
+        valid = (request >= 0) & (slot >= 0) & (key_pos <= position)
+        page = tl.load(blocks_ptr + request * table_stride + key_pos // PAGE, valid, 0).to(tl.int64)
+        addresses = page * k0 + (key_pos % PAGE) * k1 + (head // REPEATS) * k2
+        cache_offset = addresses[:, None] + channel[None, :] * k3
+        keys = tl.load(key_cache_ptr + cache_offset, valid[:, None], 0).to(tl.float32)
+        distance = position - key_pos
+        bias = tl.load(relative_ptr + row * r0 + head * r1 + distance * r2, valid & (distance < REL), 0).to(tl.float32)
+        score = tl.sum(keys * query_vec[None, :], axis=1) * SCALE + bias
+        score = tl.where(valid, score, -1.0e30)
+        next_max = tl.maximum(maximum, tl.max(score, axis=0))
+        weight = tl.where(valid, tl.exp(score - next_max), 0.0)
+        values = tl.load(value_cache_ptr + cache_offset, valid[:, None], 0).to(tl.float32)
+        old_scale = tl.exp(maximum - next_max)
+        mixed = mixed * old_scale + tl.sum(weight[:, None] * values, axis=0)
+        total = total * old_scale + tl.sum(weight, axis=0)
+        maximum = next_max
     part = parts_ptr + (query * SPLITS + split) * (WIDTH + 2)
     tl.store(part + channel, mixed)
     tl.store(part + WIDTH, maximum)
-    tl.store(part + WIDTH + 1, tl.sum(weight, axis=0))
+    tl.store(part + WIDTH + 1, total)
 
 
 @triton.jit
@@ -166,14 +176,15 @@ def decode(
     logits and the attention sink enter the FP32 softmax, and the result
     is written to the caller's FP32 [token, head * 128] buffer.
 
-    The caller bounds the active keys to 8192 and uses tiled attention
-    for prefill and decode outside that bound. This operation reads the
-    cache after the caller writes the current K/V.
+    Long histories reuse the same split grid. Each split visits only the
+    tiles covered by the live position and accumulates FP32 softmax statistics.
+    This operation reads the cache after the caller writes the current K/V.
     """
     rows, heads, width = q.shape
     tile = 64
     # Geometric buckets avoid compiling a new kernel at every 64-token boundary.
-    splits = triton.next_power_of_2(triton.cdiv(min(context, window) if window else context, tile))
+    active_tiles = triton.cdiv(min(context, window) if window else context, tile)
+    splits = triton.next_power_of_2(min(active_tiles, 128))
     parts = torch.empty((rows * heads, splits, width + 2), device=q.device, dtype=torch.float32)
     _decode_part_kernel[(rows * heads, splits)](
         q,
@@ -196,6 +207,7 @@ def decode(
         relative.shape[-1],
         window,
         splits,
+        active_tiles > splits,
         tile,
         scale,
         num_warps=4,

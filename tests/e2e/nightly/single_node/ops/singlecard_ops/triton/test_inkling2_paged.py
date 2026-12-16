@@ -66,18 +66,19 @@ def set_positions(f, positions):
 
 
 @pytest.mark.parametrize(
-    ("window", "num_requests", "initial", "alternate"),
+    ("context", "window", "num_requests", "initial", "alternate"),
     [
-        (0, 1, range(4090, 4098), [*range(4095, 4102), -1]),
-        (1024, 2, list(range(8184, 8188)) * 2, list(range(8188, 8192)) * 2),
+        (8192, 0, 1, range(4090, 4098), [*range(4095, 4102), -1]),
+        (8192, 1024, 2, list(range(8184, 8188)) * 2, list(range(8188, 8192)) * 2),
+        (69632, 0, 1, [8191, 8192], [65567, -1]),
     ],
-    ids=("global-with-padding", "sliding-window"),
+    ids=("global-with-padding", "sliding-window", "long-context"),
 )
-def test_inkling2_paged_kv_replay(window, num_requests, initial, alternate):
+def test_inkling2_paged_kv_replay(context, window, num_requests, initial, alternate):
     if not is_950():
         pytest.skip("Inkling 2 Mini is validated on Ascend A5.")
 
-    rows, heads, kv_heads, context = 8, 24, 8, 8192
+    rows, heads, kv_heads = len(initial), 24, 8
     device = torch.device("npu", torch.npu.current_device())
     torch.manual_seed(20261209)
     cpu = fixture(rows, heads, kv_heads, context, num_requests)
@@ -125,3 +126,42 @@ def test_inkling2_paged_kv_replay(window, num_requests, initial, alternate):
     graph.replay()
     torch.npu.synchronize()
     check("replay")
+
+
+def test_inkling2_paged_replay_at_model_context():
+    if not is_950():
+        pytest.skip("Inkling 2 Mini is validated on Ascend A5.")
+
+    device = torch.device("npu", torch.npu.current_device())
+    context = 1_048_576
+    key_cache = torch.zeros((3, PAGE, 1, D), dtype=torch.bfloat16, device=device)
+    value_cache = torch.zeros_like(key_cache)
+    value_cache[1].fill_(1)
+    value_cache[2].fill_(64)
+    # Reuse physical pages to exercise a full logical history within a small KV allocation.
+    blocks = torch.zeros((1, context // PAGE), dtype=torch.int32, device=device)
+    blocks[:, context // (2 * PAGE) :].fill_(1)
+    blocks[:, -1].fill_(2)
+    q = torch.zeros((1, 1, D), dtype=torch.bfloat16, device=device)
+    relative = torch.zeros((1, 1, REL), dtype=torch.bfloat16, device=device)
+    sinks = torch.zeros((1, 1), dtype=torch.float32, device=device)
+    positions = torch.full((1,), context // 2 - 1, dtype=torch.int64, device=device)
+    slots = torch.zeros_like(positions)
+    requests = torch.zeros_like(positions, dtype=torch.int32)
+    output = torch.empty((1, D), dtype=torch.float32, device=device)
+
+    def run():
+        decode(
+            q, relative, sinks, key_cache, value_cache, positions, slots, requests, blocks, context, 0, D**-0.5, output
+        )
+
+    run()
+    torch.testing.assert_close(output.cpu(), torch.zeros((1, D)))
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        run()
+    positions.fill_(context - 1)
+    graph.replay()
+    # Equal scores give one unit of weight to every key and to the sink.
+    expected = (context // 2 - PAGE + 64 * PAGE) / (context + 1)
+    torch.testing.assert_close(output.cpu(), torch.full((1, D), expected), atol=1e-5, rtol=1e-5)

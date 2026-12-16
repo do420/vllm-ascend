@@ -28,15 +28,12 @@ class ConvMetadataBuilder(AttentionMetadataBuilder[ConvMetadata]):
 
         model = vllm_config.model_config
         cfg = model.hf_text_config
-        # Decode uses a fixed split grid. Larger contexts need the native
-        # attention fallback, which reads live lengths on the host.
         if (
             HAS_TRITON
             and is_950()
             and cfg.head_dim == cfg.swa_head_dim == 128
             and model.dtype == torch.bfloat16
             and model.quantization == "inkling2"
-            and model.max_model_len <= 8192
             and vllm_config.scheduler_config.max_num_seqs <= 16
             and vllm_config.speculative_config is None
         ):
