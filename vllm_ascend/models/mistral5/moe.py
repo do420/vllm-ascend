@@ -5,6 +5,11 @@ from torch import nn
 from vllm.distributed import get_tensor_model_parallel_world_size, tensor_model_parallel_all_reduce
 from vllm.models.mistral.mistral5.nvidia.mlp import ClampedReLU2FeedForward  # type: ignore[import-not-found]
 
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.hardware_profile import WeightFormat
+from vllm_ascend.quantization.methods.base import require_mx_weight_format
+from vllm_ascend.utils import enable_custom_op
+
 from .ops import combine_tokens, route_tokens, routed_clamped_relu2
 
 
@@ -18,7 +23,7 @@ class NanoFFN(ClampedReLU2FeedForward):
 
 
 class NanoExperts(nn.Module):
-    """BF16 tensor-parallel experts stored in grouped matmul [E, K, N] order."""
+    """TP experts with BF16 activations and either BF16 or packed MXFP4 weights."""
 
     def __init__(
         self,
@@ -38,20 +43,39 @@ class NanoExperts(nn.Module):
         self.route = custom_routing_function
         self.top_k = top_k
         self.limit = activation_clamped_relu2_limit
-        width = intermediate_size // get_tensor_model_parallel_world_size()
+        width, remainder = divmod(intermediate_size, get_tensor_model_parallel_world_size())
+        if remainder:
+            raise ValueError("Nano expert width must be divisible by TP size")
+        self.packed_mxfp4 = get_ascend_config().enable_mxfp4_expert_gmm
+        if self.packed_mxfp4:
+            require_mx_weight_format(WeightFormat.MXFP4)
+            if not enable_custom_op() or not hasattr(torch.ops._C_ascend, "grouped_matmul_w4a16_mx"):
+                raise RuntimeError("Rebuild the Ascend extension with grouped_matmul_w4a16_mx support")
+            for name, k, n in (("w1", hidden_size, width), ("w2", width, hidden_size)):
+                if k % 32 or n % 16:
+                    raise ValueError("Nano TP shard must contain complete MX groups and NZ tiles")
+                weight = torch.empty(num_experts, n // 16, k // 16, 16, 8, dtype=torch.uint8)
+                scale = torch.empty(num_experts, k // 32, n, dtype=torch.uint8)
+                self.register_parameter(name, nn.Parameter(weight, requires_grad=False))
+                self.register_parameter(name + "_scale", nn.Parameter(scale, requires_grad=False))
+            return
+        self.w1_scale = self.w2_scale = None
         self.w1 = nn.Parameter(torch.empty(num_experts, hidden_size, width, dtype=torch.bfloat16), requires_grad=False)
         self.w2 = nn.Parameter(torch.empty(num_experts, width, hidden_size, dtype=torch.bfloat16), requires_grad=False)
+
+    def _project(self, x, weight, scale, ends):
+        if self.packed_mxfp4:
+            return torch.ops._C_ascend.grouped_matmul_w4a16_mx(x, weight, scale.view(torch.float8_e8m0fnu), ends)
+        return torch_npu.npu_grouped_matmul(
+            x=[x], weight=[weight], group_list=ends, group_list_type=0, split_item=2, group_type=0
+        )[0]
 
     def forward(self, x, router_logits):
         if x.size(0) == 0:
             return x
         scores, ids = self.route(x, router_logits, self.top_k, True)
         grouped, order, ends = route_tokens(x, ids, self.w1.size(0))
-        hidden = torch_npu.npu_grouped_matmul(
-            x=[grouped], weight=[self.w1], group_list=ends, group_list_type=0, split_item=2, group_type=0
-        )[0]
+        hidden = self._project(grouped, self.w1, self.w1_scale, ends)
         activated = routed_clamped_relu2(hidden, self.limit)
-        output = torch_npu.npu_grouped_matmul(
-            x=[activated], weight=[self.w2], group_list=ends, group_list_type=0, split_item=2, group_type=0
-        )[0]
+        output = self._project(activated, self.w2, self.w2_scale, ends)
         return tensor_model_parallel_all_reduce(combine_tokens(output, order, scores))

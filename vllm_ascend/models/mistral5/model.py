@@ -13,7 +13,7 @@ from vllm.models.mistral.mistral5.nvidia import moe  # type: ignore[import-not-f
 
 from .attention import NanoGDP, NanoMQA
 from .moe import NanoExperts, NanoFFN
-from .ops import copy_expert_shard, dequantize_expert_shard
+from .ops import copy_expert_shard, dequantize_expert_shard, pack_expert_nz
 
 _MAX_PENDING_EXPERT_BYTES = 64 * 1024 * 1024
 
@@ -91,6 +91,25 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
                 ):
                     raise ValueError(f"Unexpected or duplicate expert tensor {raw_name}")
                 shard = copy_expert_shard(tensor, projection, rank, tp_size)
+                if destination + "_scale" in params:
+                    dest = destination if leaf == "weight" else destination + "_scale"
+                    target = params[dest][index]
+                    if leaf == "weight":
+                        shard = pack_expert_nz(shard)
+                    else:
+                        if shard.max().item() > 252:
+                            raise ValueError(f"Invalid or potentially overflowing E8M0 scale for {raw_name}")
+                        shard = shard.T.contiguous()
+                    if shard.shape != target.shape:
+                        raise ValueError(f"Unexpected packed shape for {raw_name}: {shard.shape}")
+                    target.copy_(shard)
+                    # The two packed leaves already live in their final storage.
+                    if previous is None:
+                        pending[key] = (leaf, shard.shape)
+                    else:
+                        pending.pop(key)
+                        loaded_experts.add(key)
+                    continue
                 target = params[destination][index]
                 rows, packed_cols = shard.shape
                 expanded_cols = packed_cols * (2 if leaf == "weight" else 32)
@@ -124,6 +143,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
                 f"Incomplete Nano expert checkpoint: loaded {len(loaded_experts)} of {expected} projections"
             )
         loaded.update(name for name, _ in loaded_experts)
+        loaded.update(name + "_scale" for name, _ in loaded_experts if name + "_scale" in params)
         # Pixtral consumes the inner loader's result, so the outer default loader
         # cannot detect missing parameters or a partially filled QKV/conv stack.
         missing = params.keys() - loaded

@@ -16,6 +16,7 @@ from vllm_ascend.models.mistral5.ops import (
     combine_tokens,
     copy_expert_shard,
     dequantize_expert_shard,
+    pack_expert_nz,
     route_tokens,
     routed_clamped_relu2,
     write_decode_states,
@@ -252,6 +253,65 @@ class TestMistral5Nano(unittest.TestCase):
             torch.testing.assert_close(torch.cat(shards, axis), expected.T.bfloat16(), rtol=0, atol=0)
         with self.assertRaisesRegex(ValueError, "scale group"):
             copy_expert_shard(scales, "w2", 0, 8)
+
+    def test_packed_experts_preserve_nibbles_and_scales_across_tp(self):
+        gen = torch.Generator().manual_seed(42)
+        raw = torch.randint(256, (128, 128), generator=gen, dtype=torch.uint8)
+        scales = torch.randint(117, 130, (128, 8), generator=gen, dtype=torch.uint8)
+        expected = dequantize_expert_shard(raw, scales)
+        for tp in (1, 2, 4, 8):
+            for projection, axis in (("w1", 1), ("w2", 0)):
+                shards = []
+                for rank in range(tp):
+                    w = copy_expert_shard(raw, projection, rank, tp)
+                    s = copy_expert_shard(scales, projection, rank, tp)
+                    nz = pack_expert_nz(w)
+                    # Decode physical NZ tiles independently in logical [K, N] order.
+                    packed_n = nz.permute(1, 2, 0, 3).reshape(w.size(1) * 2, -1)
+                    codes = torch.stack((packed_n & 15, packed_n >> 4), dim=-1).flatten(1)
+                    values = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])[(codes & 7).long()]
+                    values = torch.where(codes >= 8, -values, values)
+                    shards.append((values * torch.exp2(s.T.float() - 127).repeat_interleave(32, 0)).bfloat16())
+                torch.testing.assert_close(torch.cat(shards, axis), expected, rtol=0, atol=0)
+        for shape in ((15, 16), (16, 15)):
+            with self.assertRaisesRegex(ValueError, "MXFP4 bytes"):
+                pack_expert_nz(torch.zeros(shape, dtype=torch.uint8))
+
+    def test_packed_loader_accepts_either_order_and_checks_pairs(self):
+        model = self._import_nano("model")
+        loader = torch.nn.Module()
+        loader.config = SimpleNamespace(hybrid_layer_pattern="ME")
+        loader.num_moe_layers = loader.num_routed_experts = 1
+        loader._packed_weights_mapper = lambda: None
+        loader.model = torch.nn.Module()
+        layer = torch.nn.Module()
+        loader.model.layers = torch.nn.ModuleList([layer])
+        layer.mlp = torch.nn.Module()
+        experts = layer.mlp.experts = torch.nn.ParameterDict()
+        entries = []
+        raw = torch.arange(512, dtype=torch.int64).byte().view(32, 16)
+        scale = torch.arange(32, dtype=torch.uint8).view(32, 1) + 100
+        for p in ("w1", "w2"):
+            experts[p] = torch.nn.Parameter(torch.empty(1, 2, 2, 16, 8, dtype=torch.uint8), requires_grad=False)
+            experts[p + "_scale"] = torch.nn.Parameter(torch.empty(1, 1, 32, dtype=torch.uint8), requires_grad=False)
+            prefix = f"layers.1.experts.0.{p}."
+            pair = [(prefix + "weight", raw), (prefix + "weight_scale", scale)]
+            entries.extend(pair if p == "w1" else pair[::-1])
+        load = model.AscendMistral5NanoForCausalLM.load_weights
+        with (
+            patch.object(model, "get_tensor_model_parallel_rank", return_value=0),
+            patch.object(model, "get_tensor_model_parallel_world_size", return_value=1),
+        ):
+            load(loader, entries)
+            for p in ("w1", "w2"):
+                torch.testing.assert_close(experts[p][0], pack_expert_nz(raw))
+                torch.testing.assert_close(experts[p + "_scale"][0], scale.T)
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                load(loader, entries[:-1])
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                load(loader, [entries[0], *entries])
+            with self.assertRaisesRegex(ValueError, "E8M0"):
+                load(loader, [(entries[1][0], torch.full_like(scale, 255)), *entries])
 
     def test_expert_loader_stages_weights_first_within_host_budget(self):
         model = self._import_nano("model")

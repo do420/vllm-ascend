@@ -16,7 +16,7 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
         if mm is not None and not mm.language_model_only:
             raise ValueError("Mistral 5 Nano requires --language-model-only")
         if model_config.quantization or model_config.quantization_config:
-            raise ValueError("Nano loads the original MXFP4 experts into BF16. Omit --quantization.")
+            raise ValueError("Nano loads the original MXFP4 experts directly. Omit --quantization.")
         quant = model_config.model_arch_config.quantization_config
         if quant and quant.get("quant_method") != "mistral5":
             raise ValueError("Nano requires the original Mistral 5 MXFP4 checkpoint")

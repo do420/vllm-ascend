@@ -824,6 +824,8 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
+    # Keep routed MXFP4 weights packed on supported W4A16 paths. Trades decode speed for capacity.
+    enable_mxfp4_expert_gmm: bool = False
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;

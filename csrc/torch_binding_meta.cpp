@@ -1651,6 +1651,13 @@ void npu_indexer_region_score_ids_out_meta(
     }
 }
 
+at::Tensor grouped_matmul_w4a16_mx_meta(
+    const at::Tensor& x, const at::Tensor& weight, const at::Tensor&, const at::Tensor&)
+{
+    c10::SymDimVector shape = {x.sym_size(0), weight.sym_size(1) * 16};
+    return at::empty_symint(shape, x.options());
+}
+
 std::tuple<at::Tensor, at::Tensor> gmm_swiglu_oai_mx_quant_meta(
     const at::Tensor& x, at::TensorList weight, at::TensorList, const at::Tensor&,
     const at::Tensor&, c10::optional<int64_t>, c10::optional<double>,
@@ -1706,6 +1713,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     //Gemma rmsnorm meta implementation
     ops.impl("npu_gemma_rms_norm", &vllm_ascend::meta::npu_gemma_rms_norm_meta);
     ops.impl("dequant_situ_quant", &vllm_ascend::meta::dequant_situ_quant_meta);
+    ops.impl("grouped_matmul_w4a16_mx", &vllm_ascend::meta::grouped_matmul_w4a16_mx_meta);
     ops.impl("gmm_swiglu_oai_mx_quant", &vllm_ascend::meta::gmm_swiglu_oai_mx_quant_meta);
 
     ops.impl("grouped_matmul_situ_quant", &vllm_ascend::meta::grouped_matmul_situ_quant_meta);
