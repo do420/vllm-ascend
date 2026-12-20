@@ -1,0 +1,7 @@
+pr: 27306
+entries:
+  - category: feature
+    text: >-
+      Added opt-in packed MXFP4 expert execution for Mistral 5 Nano on Ascend 950DT.
+      Set `--additional-config '{"enable_mxfp4_expert_gmm":true}'` to reduce weight
+      memory while keeping BF16 activations.
