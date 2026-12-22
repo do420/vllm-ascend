@@ -5,8 +5,8 @@ import torch_npu
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.models.mistral5.moe import prepare_mxfp4_gmm_weight
 from vllm_ascend.models.mistral5.ops import dequantize_expert_shard
-from vllm_ascend.quantization.methods.wna16.w4a16_mxfp4 import prepare_mxfp4_gmm_weight
 
 
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")

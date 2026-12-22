@@ -8,9 +8,17 @@ from vllm.models.mistral.mistral5.nvidia.mlp import ClampedReLU2FeedForward  # t
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.quantization.methods.base import require_mx_weight_format
-from vllm_ascend.quantization.methods.wna16.w4a16_mxfp4 import prepare_mxfp4_gmm_weight
+from vllm_ascend.quantization.methods.wna16.w4a16_mxfp4 import unpack_uint8_to_fp4_return_float32
+from vllm_ascend.quantization.nz import bf16_nz
 
 from .ops import combine_tokens, route_tokens, routed_clamped_relu2
+
+
+def prepare_mxfp4_gmm_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Convert checkpoint E2M1 bytes to the native W4A16 grouped-matmul layout."""
+    weight = unpack_uint8_to_fp4_return_float32(weight).transpose(1, 2)
+    weight = bf16_nz().cast(weight)
+    return torch_npu.npu_convert_weight_to_int4pack(weight).contiguous()
 
 
 class NanoFFN(ClampedReLU2FeedForward):

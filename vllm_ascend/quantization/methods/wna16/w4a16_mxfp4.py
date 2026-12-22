@@ -50,13 +50,6 @@ def unpack_uint8_to_fp4_return_float32(packed: torch.Tensor) -> torch.Tensor:
     return fp4_values[unpacked.to(torch.long)]
 
 
-def prepare_mxfp4_gmm_weight(weight: torch.Tensor) -> torch.Tensor:
-    """Convert checkpoint E2M1 bytes to the native W4A16 grouped-matmul layout."""
-    weight = unpack_uint8_to_fp4_return_float32(weight).transpose(1, 2)
-    weight = bf16_nz().cast(weight)
-    return torch_npu.npu_convert_weight_to_int4pack(weight).contiguous()
-
-
 @register_scheme("W4A16_MXFP4", "moe")
 class AscendW4A16MXFP4FusedMoEMethod(AscendMoEScheme):
     """FusedMoE method for Ascend W4A16_MXFP4."""
@@ -66,7 +59,7 @@ class AscendW4A16MXFP4FusedMoEMethod(AscendMoEScheme):
     act_quant_type: torch.dtype | None = None
     # Like W4A16, W4A16MXFP keeps activations unquantized and has no fused
     # gmm1+act+quant kernel: the action method runs gmm1 -> activation -> gmm2.
-    fused_activations: frozenset[str] = frozenset()
+    fused_activations = frozenset()
 
     def __init__(self) -> None:
         require_mx_weight_format(WeightFormat.MXFP4)
