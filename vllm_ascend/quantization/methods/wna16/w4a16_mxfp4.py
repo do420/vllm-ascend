@@ -145,8 +145,15 @@ class AscendW4A16MXFP4FusedMoEMethod(AscendMoEScheme):
         )
 
     def process_weights_after_loading(self, layer):
-        layer.w13_weight.data = prepare_mxfp4_gmm_weight(layer.w13_weight.data)
-        layer.w2_weight.data = prepare_mxfp4_gmm_weight(layer.w2_weight.data)
+        layer.w13_weight.data = unpack_uint8_to_fp4_return_float32(layer.w13_weight.data)
+        layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
+        layer.w13_weight.data = bf16_nz().cast(layer.w13_weight.data)
+        layer.w13_weight.data = torch_npu.npu_convert_weight_to_int4pack(layer.w13_weight.data).contiguous()
+
+        layer.w2_weight.data = unpack_uint8_to_fp4_return_float32(layer.w2_weight.data)
+        layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
+        layer.w2_weight.data = bf16_nz().cast(layer.w2_weight.data)
+        layer.w2_weight.data = torch_npu.npu_convert_weight_to_int4pack(layer.w2_weight.data).contiguous()
 
         layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(1, 2).contiguous()
         layer.w2_weight_scale.data = layer.w2_weight_scale.data.transpose(1, 2).contiguous()

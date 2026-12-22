@@ -254,11 +254,12 @@ class TestMistral5Nano(unittest.TestCase):
             copy_expert_shard(scales, "w2", 0, 8)
 
     @staticmethod
-    def _expert_loader(experts):
+    def _expert_loader(experts, *, packed_mxfp4=False):
         loader = torch.nn.Module()
         loader.config = SimpleNamespace(hybrid_layer_pattern="ME")
         loader.num_moe_layers = loader.num_routed_experts = 1
         loader._packed_weights_mapper = lambda: None
+        loader.packed_mxfp4 = packed_mxfp4
         loader.model = torch.nn.Module()
         layer = torch.nn.Module()
         loader.model.layers = torch.nn.ModuleList([layer])
@@ -278,7 +279,7 @@ class TestMistral5Nano(unittest.TestCase):
             prefix = f"layers.1.experts.0.{p}."
             pair = [(prefix + "weight", raw), (prefix + "weight_scale", scale)]
             entries.extend(pair if p == "w1" else pair[::-1])
-        loader = self._expert_loader(experts)
+        loader = self._expert_loader(experts, packed_mxfp4=True)
         load = model.AscendMistral5NanoForCausalLM.load_weights
         with (
             patch.object(model, "get_tensor_model_parallel_rank", return_value=0),

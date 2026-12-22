@@ -11,6 +11,8 @@ from vllm.models.mistral.common.layer_pattern import blocks_of_sublayers  # type
 from vllm.models.mistral.mistral5.nvidia import model as mistral5  # type: ignore[import-not-found]
 from vllm.models.mistral.mistral5.nvidia import moe  # type: ignore[import-not-found]
 
+from vllm_ascend.ascend_config import get_ascend_config
+
 from .attention import NanoGDP, NanoMQA
 from .moe import NanoExperts, NanoFFN
 from .ops import copy_expert_shard, dequantize_expert_shard
@@ -35,6 +37,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
             patch.multiple(moe, FusedMoEFactory=NanoExperts, ClampedReLU2FeedForward=NanoFFN),
         ):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self.packed_mxfp4 = get_ascend_config().enable_mxfp4_expert_gmm
 
     def _init_moe_metadata(self):
         # TP-only grouped experts have no FusedMoE expert map or EPLB state.
@@ -59,6 +62,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
         pending: dict[tuple[str, int], tuple[str, torch.Tensor | torch.Size]] = {}
         pending_bytes = 0
         params = dict(self.named_parameters())
+        packed_mxfp4 = self.packed_mxfp4
 
         def text_weights():
             nonlocal pending_bytes
@@ -91,17 +95,18 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
                 ):
                     raise ValueError(f"Unexpected or duplicate expert tensor {raw_name}")
                 shard = copy_expert_shard(tensor, projection, rank, tp_size)
-                if destination + "_scale" in params:
-                    dest = destination if leaf == "weight" else destination + "_scale"
+                is_scale = leaf == "weight_scale"
+                if packed_mxfp4:
+                    dest = destination + "_scale" if is_scale else destination
                     target = params[dest][index]
-                    if leaf == "weight_scale":
+                    if is_scale:
                         if shard.max().item() > 252:
                             raise ValueError(f"Invalid or potentially overflowing E8M0 scale for {raw_name}")
                         shard = shard.T.contiguous()
                     if shard.shape != target.shape:
                         raise ValueError(f"Unexpected packed shape for {raw_name}: {shard.shape}")
                     target.copy_(shard)
-                    # Pair checkpoint leaves before converting the full expert projection.
+                    # Mark the projection loaded only after both checkpoint tensors arrive.
                     if previous is None:
                         pending[key] = (leaf, shard.shape)
                     else:
@@ -110,7 +115,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
                     continue
                 target = params[destination][index]
                 rows, packed_cols = shard.shape
-                expanded_cols = packed_cols * (2 if leaf == "weight" else 32)
+                expanded_cols = packed_cols * (32 if is_scale else 2)
                 if target.shape != (expanded_cols, rows):
                     raise ValueError(f"Unexpected {leaf} shape for {raw_name}: {shard.shape}")
 
@@ -130,7 +135,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
                     other = target.view(-1)[: other.numel()].to(device="cpu", dtype=torch.uint8).view(other)
                 else:
                     pending_bytes -= other.nbytes
-                weight, scale = (shard, other) if leaf == "weight" else (other, shard)
+                weight, scale = (other, shard) if is_scale else (shard, other)
                 target.copy_(dequantize_expert_shard(weight, scale))
                 loaded_experts.add(key)
 
@@ -141,7 +146,8 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
                 f"Incomplete Nano expert checkpoint: loaded {len(loaded_experts)} of {expected} projections"
             )
         loaded.update(name for name, _ in loaded_experts)
-        loaded.update(name + "_scale" for name, _ in loaded_experts if name + "_scale" in params)
+        if packed_mxfp4:
+            loaded.update(name + "_scale" for name, _ in loaded_experts)
         # Pixtral consumes the inner loader's result, so the outer default loader
         # cannot detect missing parameters or a partially filled QKV/conv stack.
         missing = params.keys() - loaded
