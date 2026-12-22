@@ -18,6 +18,8 @@ from .moe import NanoExperts, NanoFFN
 from .ops import copy_expert_shard, dequantize_expert_shard
 
 _MAX_PENDING_EXPERT_BYTES = 64 * 1024 * 1024
+# The largest E8M0 code for which the maximum FP4 magnitude (6) fits in BF16 after scaling.
+_MAX_E8M0_SCALE_CODE_FOR_BF16 = 252
 
 
 class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
@@ -100,7 +102,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
                     dest = destination + "_scale" if is_scale else destination
                     target = params[dest][index]
                     if is_scale:
-                        if shard.max().item() > 252:
+                        if shard.max().item() > _MAX_E8M0_SCALE_CODE_FOR_BF16:
                             raise ValueError(f"Invalid or potentially overflowing E8M0 scale for {raw_name}")
                         shard = shard.T.contiguous()
                     if shard.shape != target.shape:
@@ -156,7 +158,8 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
                 missing.update(f"{name}.{shard}" for shard in module.pop_missing_shards())
         if missing:
             raise ValueError(f"Incomplete Nano text checkpoint, missing {sorted(missing)[:8]}")
-        for module in self.modules():
-            if isinstance(module, NanoExperts):
-                module.prepare_packed_weights()
+        if packed_mxfp4:
+            for module in self.modules():
+                if isinstance(module, NanoExperts):
+                    module.prepare_packed_weights()
         return loaded
