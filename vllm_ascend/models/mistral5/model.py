@@ -11,9 +11,10 @@ from vllm.models.mistral.common.layer_pattern import blocks_of_sublayers  # type
 from vllm.models.mistral.mistral5.nvidia import model as mistral5  # type: ignore[import-not-found]
 from vllm.models.mistral.mistral5.nvidia import moe  # type: ignore[import-not-found]
 
+from . import ops
 from .attention import NanoGDP, NanoMQA
 from .moe import NanoExperts, NanoFFN
-from .ops import copy_expert_shard, dequantize_expert_shard, pack_expert_nz
+from .ops import copy_expert_shard, dequantize_expert_shard
 
 _MAX_PENDING_EXPERT_BYTES = 64 * 1024 * 1024
 
@@ -95,7 +96,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
                     dest = destination if leaf == "weight" else destination + "_scale"
                     target = params[dest][index]
                     if leaf == "weight":
-                        shard = pack_expert_nz(shard)
+                        shard = ops.pack_expert_nz(shard)
                     else:
                         if shard.max().item() > 252:
                             raise ValueError(f"Invalid or potentially overflowing E8M0 scale for {raw_name}")
