@@ -253,8 +253,8 @@ class TestMistral5Nano(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "scale group"):
             copy_expert_shard(scales, "w2", 0, 8)
 
-    def test_packed_loader_accepts_either_order_and_checks_pairs(self):
-        model = self._import_nano("model")
+    @staticmethod
+    def _expert_loader(experts):
         loader = torch.nn.Module()
         loader.config = SimpleNamespace(hybrid_layer_pattern="ME")
         loader.num_moe_layers = loader.num_routed_experts = 1
@@ -263,7 +263,12 @@ class TestMistral5Nano(unittest.TestCase):
         layer = torch.nn.Module()
         loader.model.layers = torch.nn.ModuleList([layer])
         layer.mlp = torch.nn.Module()
-        experts = layer.mlp.experts = torch.nn.ParameterDict()
+        layer.mlp.experts = experts
+        return loader
+
+    def test_packed_loader_preserves_weights_and_scale_layout(self):
+        model = self._import_nano("model")
+        experts = torch.nn.ParameterDict()
         entries = []
         raw = torch.arange(512, dtype=torch.int64).byte().view(32, 16)
         scale = torch.arange(32, dtype=torch.uint8).view(32, 1) + 100
@@ -273,6 +278,7 @@ class TestMistral5Nano(unittest.TestCase):
             prefix = f"layers.1.experts.0.{p}."
             pair = [(prefix + "weight", raw), (prefix + "weight_scale", scale)]
             entries.extend(pair if p == "w1" else pair[::-1])
+        loader = self._expert_loader(experts)
         load = model.AscendMistral5NanoForCausalLM.load_weights
         with (
             patch.object(model, "get_tensor_model_parallel_rank", return_value=0),
@@ -287,22 +293,15 @@ class TestMistral5Nano(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "duplicate"):
                 load(loader, [entries[0], *entries])
             with self.assertRaisesRegex(ValueError, "E8M0"):
-                load(loader, [(entries[1][0], torch.full_like(scale, 255)), *entries])
+                name, _ = entries[1]
+                load(loader, [entries[0], (name, torch.full_like(scale, 255)), *entries[2:]])
 
     def test_expert_loader_stages_weights_first_within_host_budget(self):
         model = self._import_nano("model")
-        loader = torch.nn.Module()
-        loader.config = SimpleNamespace(hybrid_layer_pattern="ME")
-        loader.num_moe_layers = loader.num_routed_experts = 1
-        loader._packed_weights_mapper = lambda: None
-        loader.model = torch.nn.Module()
-        layer = torch.nn.Module()
-        loader.model.layers = torch.nn.ModuleList([layer])
-        layer.mlp = torch.nn.Module()
         experts = torch.nn.ParameterDict(
             {p: torch.nn.Parameter(torch.zeros(1, 32, 1, dtype=torch.bfloat16)) for p in ("w1", "w2")}
         )
-        layer.mlp.experts = experts
+        loader = self._expert_loader(experts)
 
         def checkpoint():
             for projection in ("w1", "w2"):
