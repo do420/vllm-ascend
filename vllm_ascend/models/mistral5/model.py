@@ -11,7 +11,6 @@ from vllm.models.mistral.common.layer_pattern import blocks_of_sublayers  # type
 from vllm.models.mistral.mistral5.nvidia import model as mistral5  # type: ignore[import-not-found]
 from vllm.models.mistral.mistral5.nvidia import moe  # type: ignore[import-not-found]
 
-from . import ops
 from .attention import NanoGDP, NanoMQA
 from .moe import NanoExperts, NanoFFN
 from .ops import copy_expert_shard, dequantize_expert_shard
@@ -95,16 +94,14 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
                 if destination + "_scale" in params:
                     dest = destination if leaf == "weight" else destination + "_scale"
                     target = params[dest][index]
-                    if leaf == "weight":
-                        shard = ops.pack_expert_nz(shard)
-                    else:
+                    if leaf == "weight_scale":
                         if shard.max().item() > 252:
                             raise ValueError(f"Invalid or potentially overflowing E8M0 scale for {raw_name}")
                         shard = shard.T.contiguous()
                     if shard.shape != target.shape:
                         raise ValueError(f"Unexpected packed shape for {raw_name}: {shard.shape}")
                     target.copy_(shard)
-                    # The two packed leaves already live in their final storage.
+                    # Pair checkpoint leaves before converting the full expert projection.
                     if previous is None:
                         pending[key] = (leaf, shard.shape)
                     else:
@@ -153,4 +150,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
                 missing.update(f"{name}.{shard}" for shard in module.pop_missing_shards())
         if missing:
             raise ValueError(f"Incomplete Nano text checkpoint, missing {sorted(missing)[:8]}")
+        for module in self.modules():
+            if isinstance(module, NanoExperts):
+                module.prepare_packed_weights()
         return loaded

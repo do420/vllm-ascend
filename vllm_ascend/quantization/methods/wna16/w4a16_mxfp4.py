@@ -50,6 +50,13 @@ def unpack_uint8_to_fp4_return_float32(packed: torch.Tensor) -> torch.Tensor:
     return fp4_values[unpacked.to(torch.long)]
 
 
+def prepare_mxfp4_gmm_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Convert checkpoint E2M1 bytes to the native W4A16 grouped-matmul layout."""
+    weight = unpack_uint8_to_fp4_return_float32(weight).transpose(1, 2)
+    weight = bf16_nz().cast(weight)
+    return torch_npu.npu_convert_weight_to_int4pack(weight).contiguous()
+
+
 @register_scheme("W4A16_MXFP4", "moe")
 class AscendW4A16MXFP4FusedMoEMethod(AscendMoEScheme):
     """FusedMoE method for Ascend W4A16_MXFP4."""
@@ -59,7 +66,7 @@ class AscendW4A16MXFP4FusedMoEMethod(AscendMoEScheme):
     act_quant_type: torch.dtype | None = None
     # Like W4A16, W4A16MXFP keeps activations unquantized and has no fused
     # gmm1+act+quant kernel: the action method runs gmm1 -> activation -> gmm2.
-    fused_activations = frozenset()
+    fused_activations: frozenset[str] = frozenset()
 
     def __init__(self) -> None:
         require_mx_weight_format(WeightFormat.MXFP4)
@@ -138,15 +145,8 @@ class AscendW4A16MXFP4FusedMoEMethod(AscendMoEScheme):
         )
 
     def process_weights_after_loading(self, layer):
-        layer.w13_weight.data = unpack_uint8_to_fp4_return_float32(layer.w13_weight.data)
-        layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
-        layer.w13_weight.data = bf16_nz().cast(layer.w13_weight.data)
-        layer.w13_weight.data = torch_npu.npu_convert_weight_to_int4pack(layer.w13_weight.data).contiguous()
-
-        layer.w2_weight.data = unpack_uint8_to_fp4_return_float32(layer.w2_weight.data)
-        layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
-        layer.w2_weight.data = bf16_nz().cast(layer.w2_weight.data)
-        layer.w2_weight.data = torch_npu.npu_convert_weight_to_int4pack(layer.w2_weight.data).contiguous()
+        layer.w13_weight.data = prepare_mxfp4_gmm_weight(layer.w13_weight.data)
+        layer.w2_weight.data = prepare_mxfp4_gmm_weight(layer.w2_weight.data)
 
         layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(1, 2).contiguous()
         layer.w2_weight_scale.data = layer.w2_weight_scale.data.transpose(1, 2).contiguous()

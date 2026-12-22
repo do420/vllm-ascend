@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tensor operations for Nano attention and routed experts."""
+"""Tensor operations for the Nano BF16 reference path."""
 
 import torch
 import torch.nn.functional as F
@@ -81,17 +81,6 @@ def copy_expert_shard(tensor, projection, rank, tp_size):
         raise ValueError("TP split crosses an MXFP4 scale group")
     # The checkpoint iterator may reuse its buffer before the matching tensor arrives.
     return tensor.chunk(tp_size, dim)[rank].to("cpu", copy=True, memory_format=torch.contiguous_format)
-
-
-def pack_expert_nz(weight: torch.Tensor) -> torch.Tensor:
-    """Repack E2M1 [N, K/2] to NZ [N/16, K/16, 16, 8] without rounding."""
-    n, half_k = weight.shape
-    if weight.dtype != torch.uint8 or n % 16 or half_k % 16:
-        raise ValueError("Expected MXFP4 bytes with N divisible by 16 and K divisible by 32")
-    # The checkpoint pairs adjacent K values. The non-transposed GMM pairs N values.
-    even, odd = weight[::2], weight[1::2]
-    packed = torch.stack(((even & 15) | (odd << 4), (even >> 4) | (odd & 240)), dim=-1)
-    return packed.view(n // 16, 8, half_k // 8, 16).permute(0, 2, 3, 1).contiguous()
 
 
 def dequantize_expert_shard(weight, scale):

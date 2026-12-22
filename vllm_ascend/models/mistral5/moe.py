@@ -8,7 +8,7 @@ from vllm.models.mistral.mistral5.nvidia.mlp import ClampedReLU2FeedForward  # t
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.quantization.methods.base import require_mx_weight_format
-from vllm_ascend.utils import enable_custom_op
+from vllm_ascend.quantization.methods.wna16.w4a16_mxfp4 import prepare_mxfp4_gmm_weight
 
 from .ops import combine_tokens, route_tokens, routed_clamped_relu2
 
@@ -49,12 +49,10 @@ class NanoExperts(nn.Module):
         self.packed_mxfp4 = get_ascend_config().enable_mxfp4_expert_gmm
         if self.packed_mxfp4:
             require_mx_weight_format(WeightFormat.MXFP4)
-            if not enable_custom_op() or not hasattr(torch.ops._C_ascend, "grouped_matmul_w4a16_mx"):
-                raise RuntimeError("Rebuild the Ascend extension with grouped_matmul_w4a16_mx support")
             for name, k, n in (("w1", hidden_size, width), ("w2", width, hidden_size)):
                 if k % 32 or n % 16:
                     raise ValueError("Nano TP shard must contain complete MX groups and NZ tiles")
-                weight = torch.empty(num_experts, n // 16, k // 16, 16, 8, dtype=torch.uint8)
+                weight = torch.empty(num_experts, n, k // 2, dtype=torch.uint8)
                 scale = torch.empty(num_experts, k // 32, n, dtype=torch.uint8)
                 self.register_parameter(name, nn.Parameter(weight, requires_grad=False))
                 self.register_parameter(name + "_scale", nn.Parameter(scale, requires_grad=False))
@@ -63,9 +61,23 @@ class NanoExperts(nn.Module):
         self.w1 = nn.Parameter(torch.empty(num_experts, hidden_size, width, dtype=torch.bfloat16), requires_grad=False)
         self.w2 = nn.Parameter(torch.empty(num_experts, width, hidden_size, dtype=torch.bfloat16), requires_grad=False)
 
+    def prepare_packed_weights(self):
+        if self.packed_mxfp4:
+            self.w1.data = prepare_mxfp4_gmm_weight(self.w1.data)
+            self.w2.data = prepare_mxfp4_gmm_weight(self.w2.data)
+
     def _project(self, x, weight, scale, ends):
         if self.packed_mxfp4:
-            return torch.ops._C_ascend.grouped_matmul_w4a16_mx(x, weight, scale.view(torch.float8_e8m0fnu), ends)
+            return torch_npu.npu_grouped_matmul(
+                x=[x],
+                weight=[weight],
+                antiquant_scale=[scale],
+                group_list=ends,
+                group_list_type=0,
+                split_item=3,
+                group_type=0,
+                output_dtype=x.dtype,
+            )[0]
         return torch_npu.npu_grouped_matmul(
             x=[x], weight=[weight], group_list=ends, group_list_type=0, split_item=2, group_type=0
         )[0]
