@@ -253,6 +253,7 @@ class TestMistral5Nano(unittest.TestCase):
         loader.num_moe_layers = loader.num_routed_experts = 1
         loader._packed_weights_mapper = lambda: None
         loader.packed_mxfp4 = packed_mxfp4
+        loader._packed_experts_ready = False
         loader.model = torch.nn.Module()
         layer = torch.nn.Module()
         loader.model.layers = torch.nn.ModuleList([layer])
@@ -278,10 +279,6 @@ class TestMistral5Nano(unittest.TestCase):
             patch.object(model, "get_tensor_model_parallel_rank", return_value=0),
             patch.object(model, "get_tensor_model_parallel_world_size", return_value=1),
         ):
-            load(loader, entries)
-            for p in ("w1", "w2"):
-                torch.testing.assert_close(experts[p][0], raw)
-                torch.testing.assert_close(experts[p + "_scale"][0], scale.T)
             with self.assertRaisesRegex(ValueError, "Incomplete"):
                 load(loader, entries[:-1])
             with self.assertRaisesRegex(ValueError, "duplicate"):
@@ -289,6 +286,12 @@ class TestMistral5Nano(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "E8M0"):
                 name, _ = entries[1]
                 load(loader, [entries[0], (name, torch.full_like(scale, 255)), *entries[2:]])
+            load(loader, entries)
+            for p in ("w1", "w2"):
+                torch.testing.assert_close(experts[p][0], raw)
+                torch.testing.assert_close(experts[p + "_scale"][0], scale.T)
+            with self.assertRaisesRegex(NotImplementedError, "Reloading packed MXFP4"):
+                load(loader, entries)
 
     def test_expert_loader_stages_weights_first_within_host_budget(self):
         model = self._import_nano("model")

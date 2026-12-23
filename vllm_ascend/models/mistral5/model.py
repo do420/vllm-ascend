@@ -151,6 +151,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
         )
         self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
         self.packed_mxfp4 = get_ascend_config().enable_mxfp4_expert_gmm
+        self._packed_experts_ready = False
         self._init_moe_metadata()
 
     def _init_moe_metadata(self):
@@ -169,6 +170,8 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
 
     @torch.no_grad()
     def load_weights(self, weights):
+        if self._packed_experts_ready:
+            raise NotImplementedError("Reloading packed MXFP4 experts requires a fresh Nano model instance")
         blocks = blocks_of_sublayers(self.config.hybrid_layer_pattern)
         rank = get_tensor_model_parallel_rank()
         tp_size = get_tensor_model_parallel_world_size()
@@ -278,4 +281,5 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
             for module in self.modules():
                 if isinstance(module, NanoExperts):
                     module.prepare_packed_weights()
+            self._packed_experts_ready = True
         return loaded
