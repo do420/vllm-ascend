@@ -23,13 +23,15 @@ def initialize_gdn_checkpoints(layer) -> None:
     # Do not advertise unsupported layers: the upstream all-layer capability
     # check keeps the scheduler's split fallback when any layer cannot export.
     config = layer.vllm_config
+    # A layer with narrow cache rows must advertise 128-wide kernel state.
+    padded_value_state = layer.head_v_dim == 64 and getattr(layer, "prefill_state_v_dim", None) == 128
     if (
         get_mamba_cache_mode(config.cache_config) != "align"
         or config.parallel_config.prefill_context_parallel_size != 1
         or config.model_config.dtype != torch.bfloat16
         or config.parallel_config.use_ubatching
         or layer.head_k_dim != 128
-        or layer.head_v_dim not in (64, 128)
+        or (layer.head_v_dim != 128 and not padded_value_state)
     ):
         return
     if not _supports_checkpoint_boundary_policy(config):

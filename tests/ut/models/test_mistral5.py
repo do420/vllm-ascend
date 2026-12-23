@@ -3,6 +3,7 @@ import unittest
 from importlib import import_module
 from itertools import accumulate
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 import torch
@@ -11,7 +12,7 @@ from vllm import ModelRegistry
 from vllm.config import CacheConfig, CompilationConfig, CompilationMode, CUDAGraphMode, ParallelConfig
 
 from vllm_ascend.models.mistral5.config import Mistral5NanoConfig
-from vllm_ascend.models.mistral5.gdp_metadata import NanoGDPMetadataBuilder
+from vllm_ascend.models.mistral5.gdp_metadata import NanoGDPMetadataBuilder, NanoGDPPrefillMetadata
 from vllm_ascend.models.mistral5.ops import (
     combine_tokens,
     copy_expert_shard,
@@ -115,6 +116,10 @@ class TestMistral5Nano(unittest.TestCase):
     def test_gdp_checkpoints_snapshot_padded_values_and_store_cache_rows(self):
         attention = self._import_nano("attention")
         layer = self._gdp_layer_stub(CacheConfig(enable_prefix_caching=True))
+        del layer.prefill_state_v_dim
+        self._initialize_checkpoints(layer, enabled=True)
+        self.assertFalse(hasattr(layer, "_ascend_internal_checkpoint_enabled"))
+        layer.prefill_state_v_dim = 128
         gdn_checkpoint = self._initialize_checkpoints(layer, enabled=True)
         # 64-wide value heads export; a 64-token grid is whole 64-step chunks.
         self.assertEqual(attention.NanoGDP.get_cache_checkpoint_alignment(layer), 64)
@@ -169,7 +174,9 @@ class TestMistral5Nano(unittest.TestCase):
         meta.non_spec_prefill_metadata = None
         meta.checkpoint = SimpleNamespace(checkpoint_offsets=torch.tensor([0, 0, 64], dtype=torch.int32))
         builder._attach_non_spec_prefill_metadata(meta, SimpleNamespace(cu_seqlens_host=starts), torch.arange(4))
-        step_checkpoints = meta.non_spec_prefill_metadata.step_checkpoint_offsets.tolist()
+        offsets = cast(NanoGDPPrefillMetadata, meta.non_spec_prefill_metadata).step_checkpoint_offsets
+        assert offsets is not None
+        step_checkpoints = offsets.tolist()
         self.assertEqual(step_checkpoints, [0, 0, 192])
         self.assertEqual([offset % 64 for offset in step_checkpoints], [0, 0, 0])
 
