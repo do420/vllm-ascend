@@ -14,6 +14,7 @@ from vllm.models.mistral.mistral5.nvidia import model as mistral5  # type: ignor
 from vllm.models.mistral.mistral5.nvidia import moe  # type: ignore[import-not-found]
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
 
 from .attention import NanoGDP, NanoMQA
 from .moe import NanoExperts, NanoFFN
@@ -138,6 +139,12 @@ class NanoModel(mistral5.Mistral5Model):
 class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
     def __init__(self, *, vllm_config, prefix=""):
         nn.Module.__init__(self)
+        self.packed_mxfp4 = get_ascend_config().enable_mxfp4_expert_gmm
+        if self.packed_mxfp4 and not get_current_hardware_profile().supports_weight_format(WeightFormat.MXFP4):
+            raise NotImplementedError(
+                "Packed MXFP4 experts for Mistral 5 Nano require Ascend 950. "
+                "Disable enable_mxfp4_expert_gmm to load the same checkpoint in BF16 on this device."
+            )
         self.config = config = vllm_config.model_config.hf_text_config
         self.quant_config = vllm_config.quant_config
         self.model = NanoModel(vllm_config, maybe_prefix(prefix, "model"))
@@ -150,7 +157,6 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
             config.vocab_size, soft_cap=getattr(config, "softmax_tanh_gating", None)
         )
         self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
-        self.packed_mxfp4 = get_ascend_config().enable_mxfp4_expert_gmm
         self._packed_experts_ready = False
         self._init_moe_metadata()
 

@@ -228,7 +228,6 @@ class TestMistral5Nano(unittest.TestCase):
                 self.subTest(dtype=dtype),
                 patch.object(moe, "get_ascend_config", return_value=config),
                 patch.object(moe, "get_tensor_model_parallel_world_size", return_value=1),
-                patch.object(moe, "require_mx_weight_format") as check_format,
             ):
                 experts = moe.NanoExperts(
                     num_experts=2,
@@ -241,10 +240,20 @@ class TestMistral5Nano(unittest.TestCase):
                 )
                 self.assertEqual(experts.w1.dtype, dtype)
                 self.assertEqual(experts.w2.dtype, dtype)
-                if dtype == torch.uint8:
-                    check_format.assert_called_once_with(moe.WeightFormat.MXFP4)
-                else:
-                    check_format.assert_not_called()
+
+    def test_packed_experts_reject_unsupported_hardware_before_model_construction(self):
+        model = self._import_nano("model")
+        config = SimpleNamespace(enable_mxfp4_expert_gmm=True)
+        vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=object()), quant_config=None)
+        with (
+            patch.object(model, "get_ascend_config", return_value=config),
+            patch.object(model, "get_current_hardware_profile") as profile,
+            patch.object(model, "NanoModel") as nano_model,
+        ):
+            profile.return_value.supports_weight_format.return_value = False
+            with self.assertRaisesRegex(NotImplementedError, "Disable enable_mxfp4_expert_gmm"):
+                model.AscendMistral5NanoForCausalLM(vllm_config=vllm_config)
+            nano_model.assert_not_called()
 
     @staticmethod
     def _expert_loader(experts, *, packed_mxfp4=False):

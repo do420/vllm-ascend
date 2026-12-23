@@ -6,8 +6,6 @@ from vllm.distributed import get_tensor_model_parallel_world_size, tensor_model_
 from vllm.models.mistral.mistral5.nvidia.mlp import ClampedReLU2FeedForward  # type: ignore[import-not-found]
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.device.hardware_profile import WeightFormat
-from vllm_ascend.quantization.methods.base import require_mx_weight_format
 from vllm_ascend.quantization.methods.wna16.w4a16_mxfp4 import unpack_uint8_to_fp4_return_float32
 from vllm_ascend.quantization.nz import bf16_nz
 
@@ -56,7 +54,6 @@ class NanoExperts(nn.Module):
             raise ValueError("Nano expert width must be divisible by TP size")
         self.packed_mxfp4 = get_ascend_config().enable_mxfp4_expert_gmm
         if self.packed_mxfp4:
-            require_mx_weight_format(WeightFormat.MXFP4)
             for name, k, n in (("w1", hidden_size, width), ("w2", width, hidden_size)):
                 if k % 32 or n % 16:
                     raise ValueError("Nano TP shard must contain complete MX groups and NZ tiles")
@@ -74,8 +71,9 @@ class NanoExperts(nn.Module):
             self.w1.data = prepare_mxfp4_gmm_weight(self.w1.data)
             self.w2.data = prepare_mxfp4_gmm_weight(self.w2.data)
 
-    def _project(self, x, weight, scale, ends):
-        if self.packed_mxfp4:
+    @staticmethod
+    def _project(x, weight, scale, ends):
+        if scale is not None:
             return torch_npu.npu_grouped_matmul(
                 x=[x],
                 weight=[weight],
