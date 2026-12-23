@@ -360,7 +360,11 @@ class TestMistral5Nano(unittest.TestCase):
         loader.num_moe_layers = loader.num_routed_experts = 1
         loader._packed_weights_mapper = lambda: None
         loader.model = torch.nn.Module()
-        layer = torch.nn.Module()
+        layer = model.NanoBlock.__new__(model.NanoBlock)
+        torch.nn.Module.__init__(layer)
+        layer.self_attn = model.NanoGDP.__new__(model.NanoGDP)
+        torch.nn.Module.__init__(layer.self_attn)
+        layer.self_attn.register_buffer("_conv_filter_t", torch.ones(1), persistent=False)
         loader.model.layers = torch.nn.ModuleList([layer])
         layer.mlp = torch.nn.Module()
         experts = torch.nn.ParameterDict(
@@ -382,6 +386,7 @@ class TestMistral5Nano(unittest.TestCase):
             patch.object(model, "_MAX_PENDING_EXPERT_BYTES", 16),
         ):
             model.AscendMistral5NanoForCausalLM.load_weights(loader, checkpoint())
+        self.assertIsNone(layer.self_attn._conv_filter_t)
         expected = torch.tensor([0.5, 1.0] * 16, dtype=torch.bfloat16).view(1, 32, 1)
         for expert in experts.values():
             torch.testing.assert_close(expert, expected)

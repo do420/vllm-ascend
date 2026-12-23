@@ -30,7 +30,7 @@ from .sparse import NanoIndexer, NanoSparseAttention, NanoSparseBackend, sparse_
 
 
 class NanoGDP(MistralGDPAttention):
-    _conv_filter_t: torch.Tensor | None = None
+    _conv_filter_t: torch.Tensor | None
     # The arch22 chunk_fwd_o_vllm scheduler uses V // 128 tiles, so V=64
     # schedules no work. The prefill pads its 64-wide values and states up to
     # this; the extra value channels evolve independently and stay zero, and
@@ -39,6 +39,7 @@ class NanoGDP(MistralGDPAttention):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.register_buffer("_conv_filter_t", None, persistent=False)
         # Upstream exports prefill checkpoints from cuDNN only. The Triton
         # recurrence snapshots the same chunk starts, so enable them here.
         initialize_gdn_checkpoints(self)
@@ -62,8 +63,8 @@ class NanoGDP(MistralGDPAttention):
     def _conv_filter(self):
         """The filter as [inputs, dim], the layout both convolution kernels read.
 
-        The projection stores it as [dim, inputs]. Nano never reloads weights,
-        so transpose once instead of on every layer of every step.
+        The projection stores it as [dim, inputs]. The loader invalidates
+        the transpose when it loads new weights.
         """
         if self._conv_filter_t is None:
             self._conv_filter_t = self.conv1d.weight.T.contiguous()

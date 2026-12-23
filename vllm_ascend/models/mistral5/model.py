@@ -164,6 +164,9 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
 
     @torch.no_grad()
     def load_weights(self, weights):
+        for layer in self.model.layers:
+            if isinstance(layer, NanoBlock) and isinstance(layer.self_attn, NanoGDP):
+                layer.self_attn._conv_filter_t = None
         blocks = blocks_of_sublayers(self.config.hybrid_layer_pattern)
         rank = get_tensor_model_parallel_rank()
         tp_size = get_tensor_model_parallel_world_size()
