@@ -452,14 +452,29 @@ class RlConfig:
             )
         ascend_config.weight_nz_mode = 0
 
-        from vllm_ascend.platform import _disable_expandable_segments
-
-        _disable_expandable_segments()
+        RlConfig._disable_expandable_segments()
 
         if self.enable_batch_invariant:
             os.environ["VLLM_BATCH_INVARIANT"] = "1"
 
         os.environ["VLLM_SERVER_DEV_MODE"] = "1"
+
+    @staticmethod
+    def _disable_expandable_segments() -> None:
+        """Remove the allocator option that conflicts with sleep mode."""
+        npu_alloc_configs = os.getenv("PYTORCH_NPU_ALLOC_CONF", "")
+        if not npu_alloc_configs:
+            return
+
+        filtered_configs = [
+            config.strip()
+            for config in npu_alloc_configs.split(",")
+            if config.strip() and not config.strip().startswith("expandable_segments:")
+        ]
+        updated_configs = ",".join(filtered_configs)
+        if updated_configs != npu_alloc_configs:
+            os.environ["PYTORCH_NPU_ALLOC_CONF"] = updated_configs
+            logger.info("Removed expandable_segments from PYTORCH_NPU_ALLOC_CONF: %s", updated_configs)
 
 
 @config(config=ConfigDict(frozen=True))
@@ -771,6 +786,7 @@ class AscendConfig:
                 "short_request_first_config": {
                     "enabled": false,
                     "threshold": 256,
+                    "short_queue_policy": "fcfs",
                     "long_max_wait_ms": 0.0
                 },
                 "batch_job_sched_config": {
@@ -824,7 +840,7 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
-    # Keep routed MXFP4 weights packed on supported W4A16 paths. Trades decode speed for capacity.
+    # TODO: Revisit the default once packed GMM matches BF16 throughput with automatic KV cache allocation.
     enable_mxfp4_expert_gmm: bool = False
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
@@ -1167,7 +1183,10 @@ class AscendConfig:
         if vc.kv_transfer_config is not None and vc.model_config is not None and not vc.model_config.is_deepseek_mla:
             prefill_tp_size = vc.kv_transfer_config.get_from_extra_config("prefill", {"tp_size": 1})["tp_size"]
             decode_tp_size = vc.kv_transfer_config.get_from_extra_config("decode", {"tp_size": 1})["tp_size"]
-            assert prefill_tp_size % decode_tp_size == 0, "Prefill TP size must be divisible by Decode TP size."
+            if prefill_tp_size <= 0 or decode_tp_size <= 0:
+                raise ValueError("KV transfer prefill and decode TP sizes must be positive.")
+            if prefill_tp_size % decode_tp_size:
+                raise AssertionError("Prefill TP size must be divisible by Decode TP size.")
             self.pd_tp_ratio = prefill_tp_size // decode_tp_size
             if self.pd_tp_ratio > 1:
                 num_kv_head = vc.model_config.get_total_num_kv_heads()
@@ -1181,8 +1200,6 @@ class AscendConfig:
                 prefill_tp_size = min(prefill_tp_size, num_kv_head)
                 decode_tp_size = min(decode_tp_size, num_kv_head)
                 self.pd_head_ratio = prefill_tp_size // decode_tp_size
-            if self.pd_tp_ratio == 0:
-                raise AssertionError("Only support P node tp size lagger then D node tp size")
 
         # enable_kv_nz preconditions
         if self.enable_kv_nz:
@@ -1992,6 +2009,7 @@ class ShortRequestFirstConfig:
     enabled: bool = False
     threshold: int = 256
     long_max_wait_ms: float = 0.0
+    short_queue_policy: Literal["fcfs", "sjf"] = "fcfs"
 
     @model_validator(mode="after")
     def _validate_config(self):
@@ -2251,6 +2269,13 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     from vllm_ascend.platform import apply_ascend_breakable_cudagraph_allowlist
 
     apply_ascend_breakable_cudagraph_allowlist()
+
+    # The P/D ratio calculation needs valid transfer sizes. Check the local
+    # TP and DP settings even when this VllmConfig has a cached AscendConfig.
+    if getattr(vllm_config, "kv_transfer_config", None) is not None:
+        from vllm_ascend.utils import check_kv_extra_config
+
+        check_kv_extra_config(vllm_config)
 
     additional_config = vllm_config.additional_config if vllm_config.additional_config is not None else {}
     offload_options = additional_config.get("expert_offload_config")
