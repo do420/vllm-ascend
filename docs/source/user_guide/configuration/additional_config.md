@@ -555,8 +555,12 @@ Omitting `quant_dtype` selects MXFP8 on 950DT Products:
 ## GDN internal prefill checkpoints
 
 Enable with `--additional-config '{"gdn_internal_prefill_checkpoints": true}'`.
-The option remains disabled by default pending numerical and performance
-qualification of the alternate prefill recurrence on supported NPUs.
+
+On the sparse Mistral 5 Nano TP4 path, prefix caching enables this option by default.
+Internal checkpoints let prefill continue while saving the GDP state at the reusable
+prefix boundary. Set `--additional-config '{"gdn_internal_prefill_checkpoints": false}'`
+to retain aligned prefill splits. Floating-point reductions can still cause cold and
+warm generations to differ. Other configurations keep the option disabled by default.
 Requires prefix caching in align mode and vLLM with #60050. The optimization is
 experimental. Eligible GDN layers require BF16,
 K=V=128, PCP=1 and no ubatching. The upstream all-layer capability check preserves split

@@ -163,6 +163,29 @@ class TestMistral5Nano(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "speculative"):
             Mistral5NanoConfig.verify_and_update_config(config)
 
+    def test_sparse_nano_tp4_apc_defaults_to_internal_checkpoints(self):
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                enforce_eager=True,
+                max_model_len=8192,
+                hf_text_config=SimpleNamespace(hidden_size=3072, nano_topk=2048),
+            ),
+            cache_config=CacheConfig(enable_prefix_caching=True),
+            parallel_config=ParallelConfig(tensor_parallel_size=4, distributed_executor_backend="mp"),
+            speculative_config=None,
+            additional_config={},
+        )
+        key = "gdn_internal_prefill_checkpoints"
+        Mistral5NanoConfig.verify_and_update_config(config)
+        self.assertIs(config.additional_config[key], True)
+        config.additional_config[key] = False
+        Mistral5NanoConfig.verify_and_update_config(config)
+        self.assertIs(config.additional_config[key], False)
+        config.additional_config.clear()
+        config.model_config.hf_text_config.hidden_size = 5632
+        Mistral5NanoConfig.verify_and_update_config(config)
+        self.assertNotIn(key, config.additional_config)
+
     def test_gdp_checkpoints_snapshot_padded_values_and_store_cache_rows(self):
         attention = self._import_nano("attention")
         layer = self._gdp_layer_stub(CacheConfig(enable_prefix_caching=True))

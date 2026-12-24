@@ -78,6 +78,17 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
             if compilation.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
                 raise ValueError("Mistral 5 supports eager execution or FULL_DECODE_ONLY ACLGraph")
         cache.mamba_ssm_cache_dtype = "float32"
+        model = vllm_config.model_config
+        # The verified sparse Nano TP4 path can save GDP state within a prefill
+        # chunk. Default to it so APC does not split at the reusable prefix.
+        if (
+            cache.enable_prefix_caching
+            and parallel.tensor_parallel_size == 4
+            and model.hf_text_config.hidden_size == 3072
+            and model.max_model_len > model.hf_text_config.nano_topk
+            and isinstance(vllm_config.additional_config, dict)
+        ):
+            vllm_config.additional_config.setdefault("gdn_internal_prefill_checkpoints", True)
         # vLLM runs the shared hybrid cache hook after this model-specific hook.
 
 
