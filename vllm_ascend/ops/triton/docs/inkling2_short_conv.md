@@ -31,13 +31,15 @@ The input and cache have unit channel stride. The output is contiguous.
 Dynamic tap deltas are contiguous within a row. Each valid slot is unique. Negative slots and
 padded rows leave the cache untouched. Each launch updates only its stream,
 and current rows are read from the input tensor, independent of the order of
-cache writes.
+cache writes. Inkling's upstream convolution cache manager defers hits on
+prefix pages published in the same scheduling step.
 
 ## Origin and Differences
 
 - **Origin** — Ported from [vllm-ascend#26560](https://github.com/vllm-project/vllm-ascend/pull/26560).
-- **Differences** — Both eager and PIECEWISE batches use the kernel, including
-  long prefills. Each launch reads and updates one of the four streams.
+- **Differences** — Eager and PIECEWISE use the kernel for dynamic taps and for
+  static batches of up to 64 rows. Larger static batches use the tensor path.
+  Each launch reads and updates one of the four streams.
 
 ## Test Cases
 

@@ -53,8 +53,7 @@ class AscendInkling2LoopModel(AscendInkling2Model):
         for visit_id, (layer_id, _) in enumerate(self.layer_visits):
             self.layers[layer_id].register_visit(config, visit_id)
         self.cache_names = tuple(self.layers[i].attn.cache_layers[p].layer_name for i, p in self.layer_visits)
-        if not self.use_paged_conv:
-            self.cache_names += tuple(self.layers[i].conv_states[p].prefix for i, p in self.layer_visits)
+        self.conv_cache_names = tuple(self.layers[i].conv_states[p].prefix for i, p in self.layer_visits)
 
     def _run_layer(self, i, blocks, bank, cache, tau):
         layer = self.layers[i]
@@ -88,7 +87,7 @@ class AscendInkling2LoopModel(AscendInkling2Model):
 
     def forward(self, positions, inputs_embeds):
         positions = positions.contiguous()
-        prepare_batch(self.cache_names, positions, self.use_paged_conv)
+        prepare_batch(self.cache_names, positions, self.use_paged_conv, self.conv_cache_names)
         cfg = self.cfg
         tau = 1 + cfg["log_scaling_alpha"] * ((positions.float() + 1) / cfg["log_scaling_n_floor"]).clamp_min(1).log()
         blocks = [inputs_embeds]

@@ -46,6 +46,8 @@ class AscendInklingConvState(InklingConvState):
 
 # Same order as InklingConvState.stream_ranges.
 STREAMS = ("attn.k_sconv", "attn.v_sconv", "attention_output", "moe_output")
+# Above 64 rows, the static Triton specialization is slower than the tensor path on A5.
+_MAX_PAGED_STATIC_ROWS = 64
 
 
 def batch_write_indices(mappings, num_tokens):
@@ -86,7 +88,7 @@ class Batch:
 
 
 @eager_break_during_capture
-def prepare_batch(names, positions, use_paged_conv):
+def prepare_batch(names, positions, use_paged_conv, conv_names=()):
     # Keep page indices on the live forward context. A captured graph can
     # replay with different request boundaries and physical pages each step.
     ctx = get_forward_context()
@@ -105,6 +107,9 @@ def prepare_batch(names, positions, use_paged_conv):
             requests.append((slice(start, end), offset, request_read_indices(request, offset)))
             start = end
 
+    use_paged_static = use_paged_conv and len(positions) <= _MAX_PAGED_STATIC_ROWS
+    if not use_paged_static:
+        names += conv_names
     mappings = [meta[name].slot_mapping for name in names]
     batch = Batch(requests, batch_write_indices(mappings, md.num_actual_tokens))
     if use_paged_conv:
@@ -138,7 +143,7 @@ class VisitCache:
             return
 
         md = ctx.attn_metadata[state.prefix]
-        if batch.seq_idx is not None:
+        if batch.seq_idx is not None and (dynamic is not None or len(x) <= _MAX_PAGED_STATIC_ROWS):
             from vllm_ascend.ops.triton.inkling2_short_conv import paged_short_conv
 
             paged_short_conv(
