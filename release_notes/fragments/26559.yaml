@@ -5,4 +5,8 @@ entries:
       Inkling 2 Mini now processes requests in a batch in both eager mode
       and breakable PIECEWISE graphs on Ascend. To enable graph replay,
       use the V2 model runner, set `VLLM_USE_BREAKABLE_CUDAGRAPH=1` and
-      select `PIECEWISE` in the compilation configuration.
+      select `PIECEWISE` in the compilation configuration. On one Ascend
+      950DT with BF16, TP1, concurrency 1, 2,048 input tokens and 16 output
+      tokens, eager versus PIECEWISE median TTFT was 901 versus 787 ms,
+      TPOT was 145 versus 43 ms, and end-to-end latency was 3.08 versus
+      1.43 s.
