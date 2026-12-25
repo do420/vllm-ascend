@@ -46,8 +46,8 @@ class AscendInklingConvState(InklingConvState):
 
 # Same order as InklingConvState.stream_ranges.
 STREAMS = ("attn.k_sconv", "attn.v_sconv", "attention_output", "moe_output")
-# Above 64 rows, the static Triton specialization is slower than the tensor path on A5.
-_MAX_PAGED_STATIC_ROWS = 64
+# On A5, the wider static streams cross over between 32 and 64 rows.
+_MAX_PAGED_STATIC_ROWS = 32
 
 
 def batch_write_indices(mappings, num_tokens):

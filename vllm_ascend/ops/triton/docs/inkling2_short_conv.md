@@ -38,7 +38,7 @@ prefix pages published in the same scheduling step.
 
 - **Origin** — Ported from [vllm-ascend#26560](https://github.com/vllm-project/vllm-ascend/pull/26560).
 - **Differences** — Eager and PIECEWISE use the kernel for dynamic taps and for
-  static batches of up to 64 rows. Larger static batches use the tensor path.
+  static batches of up to 32 rows. Larger static batches use the tensor path.
   Each launch reads and updates one of the four streams.
 
 ## Test Cases
